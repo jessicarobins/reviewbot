@@ -68,8 +68,11 @@ The generated OCR rules require the caller's root `AGENTS.md` and
 `.github/skills/code-review/SKILL.md` by default. Projects with a different set
 of mandatory paths can pass `mandatory_rule_paths` to the reusable workflow.
 A compact shared evidence standard always applies: every finding needs a
-concrete trigger, verified code evidence, and an actionable impact. Unverified
-context is reported as a coverage gap.
+concrete trigger, verified code evidence, and an actionable impact. Inline
+findings must name an exact changed line or range that supports the issue; the
+reviewer must not guess an anchor. Valid findings without an accurate changed
+line stay in the summary with their path and reason. Unverified context is
+reported as a coverage gap.
 
 Vendored skill documents under `.agents/skills/**` and
 `**/vendor/**/SKILL.md` are excluded as review targets even though markdown
