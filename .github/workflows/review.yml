@@ -26,23 +26,29 @@ jobs:
       pull-requests: write
       issues: write
     steps:
+      - name: Resolve trusted base and review refs
+        id: refs
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "issue_comment" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              --jq '"base=\\(.base.ref)\\nhead=\\(.head.sha)"' >> "$GITHUB_OUTPUT"
+          else
+            printf 'base=%s\\nhead=%s\\n' "$BASE_REF" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout trusted caller base branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository }}
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ steps.refs.outputs.base }}
           persist-credentials: false
-
-      - name: Resolve refs for an on-demand review
-        id: refs
-        if: github.event_name == 'issue_comment'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.issue.number }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
-            --jq '"base=\(.base.ref)\nhead=\(.head.sha)"' >> "$GITHUB_OUTPUT"
 
       - name: Prepare trusted project rules and skill catalog
         id: rules
@@ -56,8 +62,8 @@ jobs:
         uses: alibaba/open-code-review@90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
         with:
           ocr_version: '1.14.9'
-          base_ref: ${{ github.event.pull_request.base.ref || steps.refs.outputs.base }}
-          head_sha: ${{ github.event.pull_request.head.sha || steps.refs.outputs.head }}
+          base_ref: ${{ steps.refs.outputs.base }}
+          head_sha: ${{ steps.refs.outputs.head }}
           llm_url: https://openrouter.ai/api/v1/chat/completions
           llm_auth_token: ${{ secrets.OPENROUTER_API_KEY }}
           llm_model: openrouter/free
