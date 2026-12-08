@@ -8,8 +8,12 @@ as review input.
 
 ## Adoption
 
-1. Add the caller workflow below, replacing the workflow ref with a reviewed
-   full commit SHA. Configure `OPENROUTER_API_KEY` in the caller repository.
+1. Add the caller workflow below and use the moving `@v1` channel. Configure
+   `OPENROUTER_API_KEY` in the caller repository. The `v1` branch advances to
+   `main` only after CI passes, so projects switch once and receive later
+   reviewbot updates without changing their workflow file. This managed channel
+   follows reviewed changes merged to `main`; use a full commit SHA instead if
+   you need an immutable pin and want to update it manually.
 2. Keep the project's mandatory rules in its own `AGENTS.md` and
    `.github/skills/code-review/SKILL.md`. Add skills under
    `.agents/skills/<name>/SKILL.md`; each file must start with YAML frontmatter
@@ -49,7 +53,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
-    uses: jessicarobins/reviewbot/.github/workflows/review.yml@5263e9327dace6f846e9df0bc197fe7166c55ee4
+    uses: jessicarobins/reviewbot/.github/workflows/review.yml@v1
     secrets:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 ```
