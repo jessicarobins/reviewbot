@@ -49,7 +49,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
-   uses: jessicarobins/reviewbot/.github/workflows/review.yml@48b622b7a129c493983af6ac47d4810a43f1e14b
+    uses: jessicarobins/reviewbot/.github/workflows/review.yml@48b622b7a129c493983af6ac47d4810a43f1e14b
     secrets:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 ```
