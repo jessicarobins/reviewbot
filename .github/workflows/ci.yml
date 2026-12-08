@@ -19,3 +19,18 @@ jobs:
       - run: npm run lint
       - run: npm run format:check
       - run: npm test
+
+  advance-v1:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tested main revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: true
+      - name: Advance the v1 reusable workflow channel
+        run: git push origin HEAD:refs/heads/v1
