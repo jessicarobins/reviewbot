@@ -38,9 +38,9 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "issue_comment" ]; then
             gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
-              --jq '"base=\\(.base.ref)\\nhead=\\(.head.sha)"' >> "$GITHUB_OUTPUT"
+              --jq '"base=\(.base.ref)\nhead=\(.head.sha)"' >> "$GITHUB_OUTPUT"
           else
-            printf 'base=%s\\nhead=%s\\n' "$BASE_REF" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+            printf 'base=%s\nhead=%s\n' "$BASE_REF" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout trusted caller base branch
