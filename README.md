@@ -1,3 +1,89 @@
-# Reviewbot
+# Open Code Review reusable workflow
 
-Reusable Open Code Review workflow and review automation.
+This repository provides an advisory GitHub Actions workflow around the pinned
+`alibaba/open-code-review` action. It reads workflow settings, mandatory review
+rules, skill metadata, skill files, and references from the calling
+repository's trusted default branch. Pull request content is passed to OCR only
+as review input.
+
+## Adoption
+
+1. Add the caller workflow below, replacing the workflow ref with a reviewed
+   full commit SHA. Configure `OPENROUTER_API_KEY` in the caller repository.
+2. Keep the project's mandatory rules in its own `AGENTS.md` and
+   `.github/skills/code-review/SKILL.md`. Add skills under
+   `.agents/skills/<name>/SKILL.md`; each file must start with YAML frontmatter
+   containing `name` and `description`.
+3. Add repository-specific code review policy and secret settings independently
+   in each project. Nothing project-specific is built into this shared selector.
+
+```yaml
+name: Open Code Review
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: >-
+      github.event.sender.type != 'Bot' &&
+      (
+        (github.event_name == 'pull_request_target' && !github.event.pull_request.draft) ||
+        (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request &&
+          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+          (github.event.comment.body == '/review' || github.event.comment.body == '/open-code-review')
+        )
+      )
+    concurrency:
+      group: open-code-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    uses: jessicarobins/reviewbot/.github/workflows/review.yml@5263e9327dace6f846e9df0bc197fe7166c55ee4
+    secrets:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+```
+
+## Skill selection
+
+The trusted base checkout supplies a name/description catalog for every
+`SKILL.md` outside ignored dependency/build directories. The review rule asks OCR to shortlist using
+those descriptions, then inspect each candidate against the PR diff and
+relevant surrounding code, including imports and call sites. OCR reads the
+selected skill and only relevant references on demand in the same pass. Empty
+catalogs are supported. Keep skill content and project keywords out of this
+repository.
+
+The generated OCR rules require the caller's root `AGENTS.md` and
+`.github/skills/code-review/SKILL.md` by default. Projects with a different set
+of mandatory paths can pass `mandatory_rule_paths` to the reusable workflow.
+A compact shared evidence standard always applies: every finding needs a
+concrete trigger, verified code evidence, and an actionable impact. Unverified
+context is reported as a coverage gap.
+
+Vendored skill documents under `.agents/skills/**` and
+`**/vendor/**/SKILL.md` are excluded as review targets even though markdown
+inclusion is enabled. Guidance can still be loaded from those trusted
+base-branch paths.
+
+## Behavior retained
+
+- PR reviews and authorized `/review` or `/open-code-review` requests.
+- Trusted default-branch checkout; PR code is read as a diff, never executed.
+- Partial OCR failures are advisory and reported in the Actions summary.
+- Incremental reviews, checkpoints, review concurrency, and outdated-thread
+  resolution behavior match the source lineaday workflow.
+
+## Local checks
+
+Run `npm install`, `npm run lint`, `npm run format:check`, and `npm test`.

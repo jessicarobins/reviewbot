@@ -1,0 +1,25 @@
+name: Prepare Open Code Review rules
+description: Load mandatory caller rules and publish a trusted skill catalog.
+inputs:
+  mandatory-rule-paths:
+    description: Newline-separated mandatory rule paths in the caller's trusted base branch.
+    required: false
+    default: |-
+      AGENTS.md
+      .github/skills/code-review/SKILL.md
+outputs:
+  rules-path:
+    description: Path to the generated Open Code Review JSON configuration.
+    value: ${{ steps.prepare.outputs.rules-path }}
+runs:
+  using: composite
+  steps:
+    - id: prepare
+      shell: bash
+      env:
+        MANDATORY_RULE_PATHS: ${{ inputs.mandatory-rule-paths }}
+        PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        REVIEW_RULES_PATH: ${{ runner.temp }}/open-code-review-rules.json
+      run: |
+        node "$GITHUB_ACTION_PATH/../../../scripts/prepare-review-rules.mjs"
+        echo "rules-path=$REVIEW_RULES_PATH" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,89 @@
+name: Reusable Open Code Review
+
+on:
+  workflow_call:
+    inputs:
+      mandatory_rule_paths:
+        description: Newline-separated mandatory rule files in the caller's trusted base branch.
+        required: false
+        type: string
+        default: |-
+          AGENTS.md
+          .github/skills/code-review/SKILL.md
+    secrets:
+      OPENROUTER_API_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Resolve trusted base and review refs
+        id: refs
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "issue_comment" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              --jq '"base=\(.base.ref)\nhead=\(.head.sha)"' >> "$GITHUB_OUTPUT"
+          else
+            printf 'base=%s\nhead=%s\n' "$BASE_REF" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout trusted caller base branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.refs.outputs.base }}
+          persist-credentials: false
+
+      - name: Prepare trusted project rules and skill catalog
+        id: rules
+        uses: jessicarobins/reviewbot/.github/actions/prepare-review-rules@ddfddce557a6c7eb0b685d3c6f2316027b06688c
+        with:
+          mandatory-rule-paths: ${{ inputs.mandatory_rule_paths }}
+
+      - name: Review pull request
+        id: ocr
+        continue-on-error: true
+        uses: alibaba/open-code-review@90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
+        with:
+          ocr_version: '1.14.9'
+          base_ref: ${{ steps.refs.outputs.base }}
+          head_sha: ${{ steps.refs.outputs.head }}
+          llm_url: https://openrouter.ai/api/v1/chat/completions
+          llm_auth_token: ${{ secrets.OPENROUTER_API_KEY }}
+          llm_model: openrouter/free
+          llm_protocol: openai
+          llm_use_anthropic: 'false'
+          llm_extra_body: '{}'
+          rule: ${{ steps.rules.outputs.rules-path }}
+          effort: low
+          review_concurrency: '2'
+          upload_artifacts: 'false'
+          incremental: 'true'
+          checkpoint_range: 'true'
+          full_review: ${{ github.event_name == 'issue_comment' && 'true' || 'false' }}
+          resolve_outdated: ${{ github.event.action == 'synchronize' && 'false' || 'true' }}
+
+      - name: Report incomplete advisory review
+        if: steps.ocr.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "::warning::Open Code Review failed or returned a partial review. See the review step for details."
+          printf '%s\n' '### Advisory review incomplete' '' \
+            'Open Code Review failed or returned a partial review. See the review step and PR comments for available findings and coverage.' \
+            >> "$GITHUB_STEP_SUMMARY"
