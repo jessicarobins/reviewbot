@@ -69,7 +69,8 @@ jobs:
           llm_model: openrouter/free
           llm_protocol: openai
           llm_use_anthropic: 'false'
-          llm_extra_body: '{}'
+          # OpenRouter tries these models in order. Keep the free router first.
+          llm_extra_body: '{"models":["openrouter/free","deepseek/deepseek-v4-flash"]}'
           rule: ${{ steps.rules.outputs.rules-path }}
           effort: low
           review_concurrency: '2'
