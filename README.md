@@ -6,6 +6,20 @@ rules, skill metadata, skill files, and references from the calling
 repository's trusted default branch. Pull request content is passed to OCR only
 as review input.
 
+## Review model routing
+
+The [reusable workflow](.github/workflows/review.yml) sends an ordered
+[model list](https://openrouter.ai/docs/guides/routing/model-fallbacks) to
+OpenRouter. It tries `openrouter/free` first. If that route fails, including
+on provider rate limits, OpenRouter can send the review to
+`deepseek/deepseek-v4-flash`. The fallback uses the caller's existing API key
+and can consume paid credits. Check that the key allows that model and has
+a spending limit appropriate for the repository.
+
+No dashboard preset is needed. Account-wide limits or insufficient credits
+can still prevent a review. Check the coverage summary on the pull request
+because incomplete reviews are advisory.
+
 ## Adoption
 
 1. Add the caller workflow below and use the moving `@v1` channel. Configure
