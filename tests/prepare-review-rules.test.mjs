@@ -57,6 +57,12 @@ test('family-yearbook archive importer change uses mandatory rules with no skill
     /Require evidence for each actionable finding/,
   );
   assert.match(config.rules[0].rule, /No project skills are present/);
+  const guidance = config.rules[0].rule;
+  assert.match(guidance, /Cover every assigned file/);
+  assert.match(guidance, /Reuse prior results/);
+  assert.match(guidance, /Stop investigating a lead/);
+  assert.match(guidance, /exact changed lines.*current diff hunk/);
+  assert.match(guidance, /even when there are no findings/);
   assert.ok(config.include.includes('**/*.md'));
   assert.ok(config.exclude.includes('.agents/skills/**'));
   assert.ok(config.exclude.includes('**/vendor/**/SKILL.md'));
