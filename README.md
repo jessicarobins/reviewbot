@@ -102,12 +102,19 @@ repository.
 The generated OCR rules require the caller's root `AGENTS.md` and
 `.github/skills/code-review/SKILL.md` by default. Projects with a different set
 of mandatory paths can pass `mandatory_rule_paths` to the reusable workflow.
-A compact shared evidence standard always applies: every finding needs a
-concrete trigger, verified code evidence, and an actionable impact. Inline
-findings must name an exact changed line or range that supports the issue; the
-reviewer must not guess an anchor. Valid findings without an accurate changed
-line stay in the summary with their path and reason. Unverified context is
-reported as a coverage gap.
+Before reporting a failure, the reviewer checks whether imports, aliases,
+SDK contracts, guards or mock defaults disprove it. A finding needs a reachable
+trigger and impact or a specific conflict with a mandatory project rule.
+Personal style preferences and speculative future changes are out of scope.
+
+The reviewer groups examples with the same cause and fix under one accurate
+changed-line anchor. Independent failures stay separate. A verified issue
+without an inline anchor goes in the summary with its location and reason.
+Missing evidence for a required check is a coverage gap.
+
+These instructions apply within each review task. Separate tasks can still
+report the same problem. OCR's incremental posting check handles overlapping
+line ranges, so similar findings on different lines can still appear.
 
 Vendored skill documents under `.agents/skills/**` and
 `**/vendor/**/SKILL.md` are excluded as review targets even though markdown
