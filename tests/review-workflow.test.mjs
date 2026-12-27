@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,7 +22,7 @@ test('only follow-up pushes wait before any review work', () => {
     first.if,
     "github.event_name == 'pull_request_target' && github.event.action == 'synchronize'",
   );
-  assert.equal(first.run, 'sleep 90');
+  assert.equal(first.run, 'sleep 180');
   assert.match(review.run, /--from "\$RANGE_FROM" --to "\$RANGE_TO"/);
 });
 
@@ -36,7 +36,7 @@ test('the free router gets a bounded investigation target without sacrificing re
     workflow.jobs.review.env.REVIEW_GUIDANCE,
     /every assigned file is covered/,
   );
-  assert.doesNotMatch(JSON.stringify(steps), /deepseek|--max-tokens-budget/);
+  assert.doesNotMatch(JSON.stringify(steps), /--max-tokens-budget/);
 });
 
 const summarize = (t, report, env = {}) => {
@@ -294,4 +294,74 @@ test('the last fully published SHA survives partial reviews and model changes', 
   assert.equal((await range()).reason, 'not_ancestor');
   writeFileSync(env.RULES_PATH, '{"rules":[]}');
   assert.equal((await range()).reason, 'config_changed');
+});
+
+test('failed reviews distinguish throttling and invalid credentials without exposing provider data', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'review-failure-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (code, completed = []) => {
+    const report = {
+      manifest: { coverage: { selected: [{}, {}], completed, reused: [] } },
+      retry_report: {
+        requests: [
+          { attempts: [{ status_code: code, request_id: 'private-id' }] },
+        ],
+      },
+    };
+    writeFileSync(join(root, 'ocr-result.json'), JSON.stringify(report));
+    const { status, stdout } = spawnSync(
+      'bash',
+      ['-eo', 'pipefail', '-c', steps.at(-1).run],
+      {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          RUNNER_TEMP: root,
+          GITHUB_STEP_SUMMARY: join(root, 'summary'),
+        },
+      },
+    );
+    assert.equal(status, completed.length ? 0 : 1);
+    assert.doesNotMatch(stdout, /private-id/);
+    const summary = summarize(t, report);
+    assert.match(summary, new RegExp('HTTP ' + code + ' failed attempts — 1'));
+    assert.doesNotMatch(summary, /private-id/);
+    return stdout;
+  };
+  assert.match(run(429), /::error::.*rate limited/);
+  assert.match(run(401), /::error::.*authentication/);
+  assert.match(run(503, [{}]), /::warning::Partial coverage/);
+});
+
+test('the reviewer configures free-first request fallback for both review ranges', () => {
+  const install = steps.find((step) => step.name === 'Install pinned reviewer');
+  const config = execFileSync(
+    'bash',
+    [
+      '-eo',
+      'pipefail',
+      '-c',
+      `
+    npm() { :; }
+    ocr() {
+      if [[ "$1" == version ]]; then
+        echo "open-code-review v$OCR_VERSION test"
+      elif [[ "$3" == llm.extra_body ]]; then
+        echo "$4"
+      elif [[ "$3" == llm.model ]]; then
+        [[ "$4" == openrouter/free ]]
+      fi
+    }
+    ${install.run}`,
+    ],
+    {
+      env: { PATH: process.env.PATH, ...workflow.jobs.review.env },
+      encoding: 'utf8',
+    },
+  );
+  assert.deepEqual(JSON.parse(config.trim().split('\n').at(-1)), {
+    models: [workflow.jobs.review.env.OCR_MODEL, 'deepseek/deepseek-v4-flash'],
+    reasoning_effort: 'low',
+  });
+  assert.doesNotMatch(review.run, /kill |free-models-per-day/);
 });

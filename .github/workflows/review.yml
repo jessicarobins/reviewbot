@@ -42,7 +42,7 @@ jobs:
       - name: Wait for follow-up pushes before spending review tokens
         if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
         shell: bash
-        run: sleep 90
+        run: sleep 180
 
       - name: Resolve trusted base and review refs
         id: refs
@@ -101,7 +101,8 @@ jobs:
           ocr config set llm.protocol openai
           ocr config set llm.use_anthropic false
           ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
-          ocr config set llm.extra_body '{"reasoning_effort":"low"}'
+          # Let OpenRouter retry individual requests without restarting the review.
+          ocr config set llm.extra_body '{"models":["openrouter/free","deepseek/deepseek-v4-flash"],"reasoning_effort":"low"}'
           ocr config set language English
 
       - name: Fetch PR objects and compute merge base
@@ -247,6 +248,9 @@ jobs:
               select(($c.selected | type) == "array") |
               "- Coverage — \(($c.completed | length) + ($c.reused | length))/\($c.selected | length) files, \([$c.failed[]? | select(.classification == "timeout")] | length) timed out",
               "- Model requests — \(.retry_report.total_requests | count), tool calls — \(.tool_calls.total | count)",
+              ([.retry_report.requests[]?.attempts[]?.status_code |
+                select(type == "number" and . >= 400 and . <= 599)] |
+                group_by(.)[] | "- HTTP \(.[0]) failed attempts — \(length)"),
               "- Input tokens — \(.summary.input_tokens | count), including \(.summary.cache_read_tokens | count) cached",
               "- Output tokens — \(.summary.output_tokens | count)"
             ' "$report"; then
@@ -254,11 +258,21 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Report incomplete advisory review
-        if: steps.ocr.outcome == 'failure'
+      - name: Report incomplete review
+        if: "!cancelled() && steps.ocr.outcome == 'failure'"
         shell: bash
         run: |
-          echo "::warning::Open Code Review failed or returned a partial review. Check the coverage summary."
-          printf '%s\n' '### Advisory review incomplete' '' \
-            'Open Code Review failed or returned a partial review. Check the usage summary and PR comments for available findings and coverage.' \
-            >> "$GITHUB_STEP_SUMMARY"
+          report="$RUNNER_TEMP/ocr-result.json"
+          message='Open Code Review failed. Check coverage and retry with /review.'
+          if jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 429)' "$report" >/dev/null 2>&1; then
+            message='OpenRouter rate limited requests (HTTP 429). Retry later with /review.'
+          elif jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 401)' "$report" >/dev/null 2>&1; then
+            message='OpenRouter rejected authentication (HTTP 401). Check the configured key.'
+          fi
+          echo "### $message" >> "$GITHUB_STEP_SUMMARY"
+          if jq -e '(.manifest.coverage | (.completed + .reused) | length) > 0' "$report" >/dev/null 2>&1; then
+            echo "::warning::Partial coverage. $message"
+          else
+            echo "::error::$message"
+            exit 1
+          fi

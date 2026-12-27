@@ -8,9 +8,12 @@ as review input.
 
 ## Review model routing
 
-The [workflow](.github/workflows/review.yml) uses only `openrouter/free`
-for both full and incremental reviews. There is no paid fallback. If the
-free route is unavailable, check the Actions summary for incomplete coverage.
+For both full and incremental reviews, the [workflow](.github/workflows/review.yml)
+asks OpenRouter to try `openrouter/free` first. If a request fails, including
+when the daily free allowance runs out, OpenRouter can route that request to
+`deepseek/deepseek-v4-flash`. The fallback uses paid OpenRouter credits.
+The reviewer continues in the same session. If both routes fail, check
+the Actions summary and request another review with `/review`.
 
 ## Review ranges
 
@@ -37,7 +40,7 @@ A newer push during review prevents publication of stale results.
 
 ## Review work and diagnostics
 
-On follow-up pushes, the workflow waits 90 seconds before calling OCR.
+On follow-up pushes, the workflow waits 180 seconds before calling OCR.
 Keep the per-PR cancellation group in the caller below so a newer push cancels
 the waiting job. The delay uses runner time but makes no model requests.
 Opening a PR, marking it ready and requesting a manual review skip the delay.
@@ -156,7 +159,9 @@ base-branch paths.
 
 - PR reviews and authorized `/review` or `/open-code-review` requests.
 - Trusted default-branch checkout; PR code is read as a diff, never executed.
-- Partial OCR failures are advisory and reported in the Actions summary.
+- Partial reviews with coverage remain advisory. A failed review covering
+  zero files fails the check. The summary counts failed HTTP attempts
+  without publishing raw provider messages.
 - Two concurrent review tasks and deduplicated inline comments. Follow-up
   pushes leave review threads open for human resolution.
 
