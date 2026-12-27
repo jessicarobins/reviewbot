@@ -1,12 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import {
-  mkdtempSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -29,25 +23,28 @@ test('only follow-up pushes wait before any review work', () => {
     "github.event_name == 'pull_request_target' && github.event.action == 'synchronize'",
   );
   assert.equal(first.run, 'sleep 90');
-  assert.equal(review.with.checkpoint_range, 'true');
-  assert.match(review.with.full_review, /issue_comment/);
+  assert.match(review.run, /--from "\$RANGE_FROM" --to "\$RANGE_TO"/);
 });
 
 test('the free router gets a bounded investigation target without sacrificing required checks', () => {
-  assert.equal(review.with.llm_model, 'openrouter/free');
-  assert.match(review.with.background, /8 context-gathering rounds/);
-  assert.match(review.with.background, /every assigned file is covered/);
-  assert.equal(review.with.max_tokens_budget, undefined);
+  assert.equal(workflow.jobs.review.env.OCR_MODEL, 'openrouter/free');
+  assert.match(
+    workflow.jobs.review.env.REVIEW_GUIDANCE,
+    /8 context-gathering rounds/,
+  );
+  assert.match(
+    workflow.jobs.review.env.REVIEW_GUIDANCE,
+    /every assigned file is covered/,
+  );
+  assert.doesNotMatch(JSON.stringify(steps), /deepseek|--max-tokens-budget/);
 });
 
 const summarize = (t, report, env = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'review-summary-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const dir = join(root, 'ocr-review.ABC12345');
-  mkdirSync(dir);
   const output = join(root, 'summary.md');
   if (report)
-    writeFileSync(join(dir, 'ocr-result.json'), JSON.stringify(report));
+    writeFileSync(join(root, 'ocr-result.json'), JSON.stringify(report));
   const step = steps.find(
     (step) => step.name === 'Summarize review coverage and usage',
   );
@@ -108,4 +105,172 @@ test('reports checkpoint success, missing metrics and a no-op separately', (t) =
     summarize(t, undefined, { RANGE_REASON: 'same_head_noop' }),
     /already reviewed/,
   );
+});
+
+// Execute the actual workflow scripts against a synthetic PR and the pinned
+// posting helper. Only the helper download needs network access.
+const stepById = (id) => steps.find((step) => step.id === id);
+const execute = async (id, github, context, env) => {
+  const outputs = {};
+  const core = {
+    info: () => {},
+    warning: () => {},
+    setOutput: (key, value) => {
+      outputs[key] = value;
+    },
+  };
+  const script = stepById(id).with.script;
+  const { runInNewContext } = await import('node:vm');
+  const { createRequire } = await import('node:module');
+  await runInNewContext('(async () => {' + script + '})()', {
+    github,
+    context,
+    core,
+    process: { env },
+    require: createRequire(import.meta.url),
+  });
+  return outputs;
+};
+
+test('the last fully published SHA survives partial reviews and model changes', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'review-flow-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  execFileSync('bash', ['-eo', 'pipefail', '-c', stepById('helper').run], {
+    env: { ...process.env, RUNNER_TEMP: root },
+  });
+  const git = (...args) =>
+    execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  let index = 0;
+  const commit = () => {
+    git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.org',
+      'commit',
+      '-qm',
+      'test-' + index++,
+      '--allow-empty',
+    );
+    return git('rev-parse', 'HEAD');
+  };
+  const base = commit();
+  const first = commit();
+  const second = commit();
+  const latest = commit();
+  git('checkout', '-q', '--detach', base);
+  const rewritten = commit();
+  let head = first;
+  let comment;
+  const save = async ({ body }) => {
+    comment = {
+      body,
+      id: 1,
+      html_url: 'https://example.org/1',
+      user: { type: 'Bot', login: 'github-actions[bot]' },
+    };
+    return { data: comment };
+  };
+  const github = {
+    rest: {
+      pulls: {
+        get: async () => ({
+          data: { head: { sha: head }, base: { ref: 'main' } },
+        }),
+      },
+      issues: {
+        listComments: async () => ({ data: comment ? [comment] : [] }),
+        createComment: save,
+        updateComment: save,
+      },
+    },
+  };
+  const context = {
+    repo: { owner: 'org', repo: 'test' },
+    issue: { number: 4 },
+    runId: 42,
+    runAttempt: 1,
+    eventName: 'pull_request_target',
+    payload: { action: 'synchronize' },
+  };
+  const env = {
+    ...workflow.jobs.review.env,
+    RUNNER_TEMP: root,
+    BASE_REF: 'main',
+    MERGE_BASE: base,
+    RULES_PATH: join(root, 'rules.json'),
+  };
+  writeFileSync(env.RULES_PATH, '{}');
+  const range = () =>
+    execute('range', github, context, { ...env, HEAD_SHA: head });
+  const post = async (scope, terminal, outcome = 'success', to = head) => {
+    const manifest = {
+      input: { resolved_head: to, resolved_base: scope.from },
+      terminal_state: terminal,
+      coverage: {
+        selected: [{ path: 'test.js' }],
+        completed: terminal === 'complete' ? [{ path: 'test.js' }] : [],
+        failed:
+          terminal === 'complete'
+            ? []
+            : [{ path: 'test.js', classification: 'timeout' }],
+        reused: [],
+      },
+    };
+    writeFileSync(
+      join(root, 'ocr-result.json'),
+      JSON.stringify({ comments: [], manifest }),
+    );
+    return execute('post', github, context, {
+      ...env,
+      RANGE_FROM: scope.from,
+      RANGE_TO: to,
+      RANGE_MODE: scope.mode,
+      CARRY: scope.carry,
+      FINGERPRINT: scope.fingerprint,
+      OUTCOME: outcome,
+    });
+  };
+  // GitHub's scripts run in the caller repository. Use the temporary git
+  // repository for ancestor checks without changing the test process cwd.
+  const original = process.env.GIT_DIR;
+  process.env.GIT_DIR = join(root, '.git');
+  t.after(() => {
+    if (original === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = original;
+  });
+  const initial = await range();
+  assert.equal(initial.from, base);
+  await post(initial, 'partial', 'failure');
+  assert.equal((await range()).from, base);
+  assert.equal((await post(initial, 'complete')).checkpoint_after, first);
+  assert.equal((await range()).reason, 'same_head_noop');
+  env.BASE_REF = 'another-base';
+  assert.equal((await range()).reason, 'base_changed');
+  env.BASE_REF = 'main';
+  comment.user = { type: 'User', login: 'untrusted' };
+  assert.equal((await range()).reason, 'author_unverified');
+  comment.user = { type: 'Bot', login: 'github-actions[bot]' };
+  head = second;
+  env.OCR_MODEL = 'different-test-model';
+  const delta = await range();
+  assert.equal(delta.from, first);
+  assert.equal((await post(delta, 'partial', 'failure')).checkpoint_after, '');
+  assert.equal((await post(delta, 'partial')).checkpoint_after, '');
+  assert.equal((await post(delta, 'complete', 'failure')).checkpoint_after, '');
+  head = latest;
+  const prior = comment.body;
+  await post(delta, 'complete', 'success', second);
+  assert.equal(comment.body, prior);
+  const recovery = await range();
+  assert.equal(recovery.from, first);
+  assert.equal((await post(recovery, 'complete')).checkpoint_after, latest);
+  context.eventName = 'issue_comment';
+  assert.equal((await range()).from, base);
+  context.eventName = 'pull_request_target';
+  head = rewritten;
+  assert.equal((await range()).reason, 'not_ancestor');
+  writeFileSync(env.RULES_PATH, '{"rules":[]}');
+  assert.equal((await range()).reason, 'config_changed');
 });
