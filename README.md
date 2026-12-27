@@ -11,7 +11,7 @@ as review input.
 For both full and incremental reviews, the [workflow](.github/workflows/review.yml)
 asks OpenRouter to try `openrouter/free` first. If a request fails, including
 when the daily free allowance runs out, OpenRouter can route that request to
-`deepseek/deepseek-v4-flash`. The fallback uses paid OpenRouter credits.
+`mistralai/mistral-5-flash`. The fallback uses paid OpenRouter credits.
 The reviewer continues in the same session. If both routes fail, check
 the Actions summary and request another review with `/review`.
 
