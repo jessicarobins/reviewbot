@@ -45,11 +45,15 @@ Keep the per-PR cancellation group in the caller below so a newer push cancels
 the waiting job. The delay uses runner time but makes no model requests.
 Opening a PR, marking it ready and requesting a manual review skip the delay.
 
-The workflow requests one review pass and low reasoning effort. Both the
-planner and reviewer receive a target of eight context-gathering rounds per
-group, with independent reads batched together. This target is guidance. The CLI enforces its minimum
-supported limit of 50 tool rounds per subtask plus a final submission round. Mandatory checks still apply. The per-task timeout remains 15
-minutes and there is no aggregate token cap.
+The workflow asks OpenRouter to disable model reasoning. OCR still plans
+larger changes and runs one review pass. Up to four groups can run at once.
+Each group gets 15 minutes for planning and review within the 37-minute
+job deadline.
+
+The planner and reviewer aim for eight context-gathering rounds per group,
+batching independent reads together. The CLI enforces its minimum supported
+limit of 50 tool rounds per subtask plus a final submission round. Mandatory
+checks still apply. There is no aggregate token cap.
 
 ### Reading the Actions summary
 
@@ -162,8 +166,8 @@ base-branch paths.
 - Partial reviews with coverage remain advisory. A failed review covering
   zero files fails the check. The summary counts failed HTTP attempts
   without publishing raw provider messages.
-- Two concurrent review tasks and deduplicated inline comments. Follow-up
-  pushes leave review threads open for human resolution.
+- Inline comments are deduplicated. Follow-up pushes leave review threads
+  open for human resolution.
 
 ## Local checks
 

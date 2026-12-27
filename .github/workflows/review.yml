@@ -102,7 +102,7 @@ jobs:
           ocr config set llm.use_anthropic false
           ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
           # Let OpenRouter retry individual requests without restarting the review.
-          ocr config set llm.extra_body '{"models":["openrouter/free","deepseek/deepseek-v4-flash"],"reasoning_effort":"low"}'
+          ocr config set llm.extra_body '{"models":["openrouter/free","deepseek/deepseek-v4-flash"],"reasoning":{"enabled":false}}'
           ocr config set language English
 
       - name: Fetch PR objects and compute merge base
@@ -171,7 +171,7 @@ jobs:
           RULES_PATH: ${{ steps.rules.outputs.rules-path }}
         run: |
           ocr review --from "$RANGE_FROM" --to "$RANGE_TO" \
-            --format json --effort low --timeout 15 --max-tools 50 --concurrency 2 \
+            --format json --effort low --timeout 15 --max-tools 50 --concurrency 4 \
             --rule "$RULES_PATH" --background "$REVIEW_GUIDANCE" \
             > "$RUNNER_TEMP/ocr-result.json" 2> "$RUNNER_TEMP/ocr-stderr.log"
 
