@@ -360,7 +360,7 @@ test('the reviewer configures free-first request fallback for both review ranges
     },
   );
   assert.deepEqual(JSON.parse(config.trim().split('\n').at(-1)), {
-    models: [workflow.jobs.review.env.OCR_MODEL, 'deepseek/deepseek-v4-flash'],
+    models: [workflow.jobs.review.env.OCR_MODEL, 'mistralai/mistral-5-flash'],
     reasoning: { enabled: false },
   });
   assert.doesNotMatch(review.run, /kill |free-models-per-day/);
