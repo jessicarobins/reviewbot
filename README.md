@@ -16,6 +16,9 @@ free route is unavailable, check the Actions summary for incomplete coverage.
 
 The workflow fetches PR commits as Git objects and keeps the trusted base
 checked out. It passes explicit `--from` and `--to` commits to the CLI.
+After preparing the caller’s rules, a separate sparse `actions/checkout`
+fetches only the helper and its package metadata from a pinned upstream
+commit into `.reviewbot-ocr/`. Both checkouts disable persisted credentials.
 The pinned GitHub helper checks the bot author and PR number before reading
 a checkpoint from the review summary. It advances the saved commit only
 after the CLI succeeds, coverage is complete and publication succeeds.
@@ -160,6 +163,6 @@ base-branch paths.
 ## Local checks
 
 Run `npm install`, `npm run lint`, `npm run format:check`, and `npm test`.
-Workflow tests use Git, Bash, jq, curl and shasum. They download and verify
-the same pinned comment helper as CI, then exercise it against a synthetic
+Workflow tests use Git, Bash and jq. They reproduce the pinned sparse
+checkout from GitHub and exercise the helper against a synthetic
 Git history and a mock GitHub API. No provider key is needed.

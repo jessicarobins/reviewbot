@@ -27,6 +27,7 @@ jobs:
       issues: write
     env:
       OCR_MODEL: openrouter/free
+      OCR_HELPER: .reviewbot-ocr/scripts/github-actions/post-review-comments.js
       OCR_VERSION: '1.14.9'
       REVIEW_GUIDANCE: >-
         Aim for at most 8 context-gathering rounds per review group.
@@ -74,14 +75,19 @@ jobs:
         with:
           mandatory-rule-paths: ${{ inputs.mandatory_rule_paths }}
 
-      - name: Install pinned GitHub comment helper
+      - name: Check out pinned OCR checkpoint and comment helper
         id: helper
-        shell: bash
-        run: |
-          helper="$RUNNER_TEMP/ocr-comments.cjs"
-          curl --fail --silent --show-error --retry 3 \
-            "https://raw.githubusercontent.com/alibaba/open-code-review/90457245bcd4a0af3ad32856c8a4f03051c43e5f/scripts/github-actions/post-review-comments.js" -o "$helper"
-          echo "e80c9116f9255c89cc50c4e915cbccc1dfaab6f766324f04bc4b29e5999129eb  $helper" | shasum -a 256 -c
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alibaba/open-code-review
+          ref: 90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
+          path: .reviewbot-ocr
+          persist-credentials: false
+          # Keep the helper's CommonJS package boundary even in ESM projects.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /package.json
+            /scripts/github-actions/post-review-comments.js
 
       - name: Install pinned reviewer
         shell: bash
@@ -126,7 +132,7 @@ jobs:
             const { spawnSync } = require('node:child_process');
             const { createHash } = require('node:crypto');
             const { readCheckpointComment, resolveCheckpointRange } =
-              require(process.env.RUNNER_TEMP + '/ocr-comments.cjs');
+              require(process.env.GITHUB_WORKSPACE + '/' + process.env.OCR_HELPER);
             const { BASE_REF, HEAD_SHA, MERGE_BASE, RULES_PATH, OCR_VERSION, REVIEW_GUIDANCE } = process.env;
             const local = '.opencodereview/rule.json';
             // Invalidate on changes to review policy, independently of model routing.
@@ -186,7 +192,7 @@ jobs:
             const fs = require('node:fs');
             const { RUNNER_TEMP, BASE_REF, MERGE_BASE, RANGE_FROM, RANGE_TO, RANGE_MODE,
               CARRY, FINGERPRINT, OUTCOME } = process.env;
-            const { runPostReviewComments } = require(RUNNER_TEMP + '/ocr-comments.cjs');
+            const { runPostReviewComments } = require(process.env.GITHUB_WORKSPACE + '/' + process.env.OCR_HELPER);
             const resultPath = RUNNER_TEMP + '/ocr-result.json';
             const raw = fs.readFileSync(resultPath, 'utf8');
             if (!raw.trim() && OUTCOME === 'failure') return;

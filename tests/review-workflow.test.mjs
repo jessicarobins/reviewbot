@@ -108,7 +108,7 @@ test('reports checkpoint success, missing metrics and a no-op separately', (t) =
 });
 
 // Execute the actual workflow scripts against a synthetic PR and the pinned
-// posting helper. Only the helper download needs network access.
+// posting helper. Only the pinned Git checkout needs network access.
 const stepById = (id) => steps.find((step) => step.id === id);
 const execute = async (id, github, context, env) => {
   const outputs = {};
@@ -135,9 +135,29 @@ const execute = async (id, github, context, env) => {
 test('the last fully published SHA survives partial reviews and model changes', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'review-flow-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  execFileSync('bash', ['-eo', 'pipefail', '-c', stepById('helper').run], {
-    env: { ...process.env, RUNNER_TEMP: root },
-  });
+  const helper = stepById('helper');
+  assert.match(helper.uses, /^actions\/checkout@[a-f0-9]{40}$/);
+  const { repository, ref, path } = helper.with;
+  assert.equal(repository, 'alibaba/open-code-review');
+  assert.match(ref, /^[a-f0-9]{40}$/);
+  assert.equal(helper.with['persist-credentials'], false);
+  assert.equal(helper.with['sparse-checkout-cone-mode'], false);
+  // Reproduce an ESM caller with its own package boundary.
+  writeFileSync(join(root, 'package.json'), '{"type":"module"}');
+  const checkout = join(root, path);
+  const upstream = (...args) =>
+    execFileSync('git', args, { cwd: checkout, encoding: 'utf8' }).trim();
+  execFileSync('git', ['init', '-q', checkout]);
+  upstream('remote', 'add', 'origin', `https://github.com/${repository}.git`);
+  upstream(
+    'sparse-checkout',
+    'set',
+    '--no-cone',
+    ...helper.with['sparse-checkout'].trim().split('\n'),
+  );
+  upstream('fetch', '-q', '--depth=1', '--no-tags', 'origin', ref);
+  upstream('checkout', '-q', '--detach', 'FETCH_HEAD');
+  assert.equal(upstream('rev-parse', 'HEAD'), ref);
   const git = (...args) =>
     execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
   git('init', '-q');
@@ -196,6 +216,7 @@ test('the last fully published SHA survives partial reviews and model changes', 
   };
   const env = {
     ...workflow.jobs.review.env,
+    GITHUB_WORKSPACE: root,
     RUNNER_TEMP: root,
     BASE_REF: 'main',
     MERGE_BASE: base,
