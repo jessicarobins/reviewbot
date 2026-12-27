@@ -68,6 +68,33 @@ test('family-yearbook archive importer change uses mandatory rules with no skill
   assert.ok(config.exclude.includes('**/vendor/**/SKILL.md'));
 });
 
+test('reviewers check counterevidence before reporting an API or test failure', (t) => {
+  const { rules } = prepareReviewRules(project(t), [
+    'AGENTS.md',
+    '.github/skills/code-review/SKILL.md',
+  ]);
+  const { rule } = rules.find(({ path }) => path === '**/*');
+  assert.match(rule, /try to disprove it/);
+  assert.match(rule, /Resolve imports and aliases/);
+  assert.match(rule, /Check SDK types or schemas/);
+  assert.match(rule, /mock defaults and actual call order/);
+  assert.match(rule, /Drop contradicted claims/);
+  assert.match(rule, /reachable trigger in the current code/);
+});
+
+test('reporting guidance preserves independent defects and explicit project requirements', (t) => {
+  const { rules } = prepareReviewRules(project(t), [
+    'AGENTS.md',
+    '.github/skills/code-review/SKILL.md',
+  ]);
+  const { rule } = rules[0];
+  assert.match(rule, /same root cause and fix into one report/);
+  assert.match(rule, /Keep independent failures separate/);
+  assert.match(rule, /Skip style preferences, hypothetical future edits/);
+  assert.match(rule, /cite the rule and the conflicting code/);
+  assert.match(rule, /Keep personal media and coordinates local/);
+});
+
 test('lineaday query mutation change can shortlist by description and find an import outside the diff', (t) => {
   const root = project(t, {
     skill: {

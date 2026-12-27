@@ -52,7 +52,7 @@ jobs:
 
       - name: Prepare trusted project rules and skill catalog
         id: rules
-        uses: jessicarobins/reviewbot/.github/actions/prepare-review-rules@3f913e820009640f44732d0182a7b01ba53ab74b
+        uses: jessicarobins/reviewbot/.github/actions/prepare-review-rules@ed677c74d89be1cf035995044f742204f872130c
         with:
           mandatory-rule-paths: ${{ inputs.mandatory_rule_paths }}
 
