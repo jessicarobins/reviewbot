@@ -101,7 +101,8 @@ jobs:
           ocr config set llm.protocol openai
           ocr config set llm.use_anthropic false
           ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
-          ocr config set llm.extra_body '{"reasoning_effort":"low"}'
+          # Let OpenRouter retry individual requests without restarting the review.
+          ocr config set llm.extra_body '{"models":["openrouter/free","deepseek/deepseek-v4-flash"],"reasoning_effort":"low"}'
           ocr config set language English
 
       - name: Fetch PR objects and compute merge base
@@ -169,24 +170,10 @@ jobs:
           RANGE_TO: ${{ steps.refs.outputs.head }}
           RULES_PATH: ${{ steps.rules.outputs.rules-path }}
         run: |
-          log="$RUNNER_TEMP/ocr-stderr.log"
           ocr review --from "$RANGE_FROM" --to "$RANGE_TO" \
             --format json --effort low --timeout 15 --max-tools 50 --concurrency 2 \
             --rule "$RULES_PATH" --background "$REVIEW_GUIDANCE" \
-            > "$RUNNER_TEMP/ocr-result.json" 2> "$log" &
-          pid=$!
-          # OCR retries a rejected request internally. Once the daily quota is
-          # gone, interrupt gracefully so it can report any completed groups.
-          while kill -0 "$pid" 2>/dev/null; do
-            sleep 1
-            if grep -Fq '429 Too Many Requests {"message":"Rate limit exceeded: free-models-per-day' "$log"; then
-              echo 'daily_limit=true' >> "$GITHUB_OUTPUT"
-              kill -TERM "$pid" 2>/dev/null || true
-              wait "$pid" || true
-              exit 1
-            fi
-          done
-          wait "$pid"
+            > "$RUNNER_TEMP/ocr-result.json" 2> "$RUNNER_TEMP/ocr-stderr.log"
 
       - name: Publish findings and preserve the last complete checkpoint
         id: post
@@ -274,14 +261,10 @@ jobs:
       - name: Report incomplete review
         if: "!cancelled() && steps.ocr.outcome == 'failure'"
         shell: bash
-        env:
-          DAILY_LIMIT: ${{ steps.ocr.outputs.daily_limit }}
         run: |
           report="$RUNNER_TEMP/ocr-result.json"
           message='Open Code Review failed. Check coverage and retry with /review.'
-          if [[ "$DAILY_LIMIT" == true ]]; then
-            message='OpenRouter daily free quota exhausted (HTTP 429). Request /review after the quota resets.'
-          elif jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 429)' "$report" >/dev/null 2>&1; then
+          if jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 429)' "$report" >/dev/null 2>&1; then
             message='OpenRouter rate limited requests (HTTP 429). Retry later with /review.'
           elif jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 401)' "$report" >/dev/null 2>&1; then
             message='OpenRouter rejected authentication (HTTP 401). Check the configured key.'

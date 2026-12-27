@@ -8,14 +8,12 @@ as review input.
 
 ## Review model routing
 
-The [workflow](.github/workflows/review.yml) uses only `openrouter/free`
-for both full and incremental reviews. There is no paid fallback. If the
-free route is unavailable, check the Actions summary for incomplete coverage.
-OpenRouter counts requests across free models. Switching to a different free
-model cannot restore an exhausted daily allowance. When OCR logs the daily
-free quota error, the workflow interrupts remaining work and lets OCR emit
-its report. Temporary throttling retains normal retries. Request a fresh
-review with `/review` after the quota resets.
+For both full and incremental reviews, the [workflow](.github/workflows/review.yml)
+asks OpenRouter to try `openrouter/free` first. If a request fails, including
+when the daily free allowance runs out, OpenRouter can route that request to
+`deepseek/deepseek-v4-flash`. The fallback uses paid OpenRouter credits.
+The reviewer continues in the same session. If both routes fail, check
+the Actions summary and request another review with `/review`.
 
 ## Review ranges
 

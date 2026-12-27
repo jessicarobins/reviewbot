@@ -36,7 +36,7 @@ test('the free router gets a bounded investigation target without sacrificing re
     workflow.jobs.review.env.REVIEW_GUIDANCE,
     /every assigned file is covered/,
   );
-  assert.doesNotMatch(JSON.stringify(steps), /deepseek|--max-tokens-budget/);
+  assert.doesNotMatch(JSON.stringify(steps), /--max-tokens-budget/);
 });
 
 const summarize = (t, report, env = {}) => {
@@ -296,10 +296,10 @@ test('the last fully published SHA survives partial reviews and model changes', 
   assert.equal((await range()).reason, 'config_changed');
 });
 
-test('failed reviews distinguish quota, temporary throttling and invalid credentials without exposing provider data', (t) => {
+test('failed reviews distinguish throttling and invalid credentials without exposing provider data', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'review-failure-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const run = (code, daily, completed = []) => {
+  const run = (code, completed = []) => {
     const report = {
       manifest: { coverage: { selected: [{}, {}], completed, reused: [] } },
       retry_report: {
@@ -318,7 +318,6 @@ test('failed reviews distinguish quota, temporary throttling and invalid credent
           PATH: process.env.PATH,
           RUNNER_TEMP: root,
           GITHUB_STEP_SUMMARY: join(root, 'summary'),
-          DAILY_LIMIT: String(daily),
         },
       },
     );
@@ -329,49 +328,40 @@ test('failed reviews distinguish quota, temporary throttling and invalid credent
     assert.doesNotMatch(summary, /private-id/);
     return stdout;
   };
-  assert.match(run(429, true), /::error::.*daily free quota/);
-  assert.match(run(429, false), /::error::.*rate limited/);
-  assert.match(run(401, false), /::error::.*authentication/);
-  assert.match(run(503, false, [{}]), /::warning::Partial coverage/);
+  assert.match(run(429), /::error::.*rate limited/);
+  assert.match(run(401), /::error::.*authentication/);
+  assert.match(run(503, [{}]), /::warning::Partial coverage/);
 });
 
-test('only daily exhaustion interrupts the reviewer and allows it to flush results', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'review-stop-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const output = join(root, 'outputs');
-  writeFileSync(output, '');
-  const run = (reason) =>
-    spawnSync(
-      'bash',
-      [
-        '-eo',
-        'pipefail',
-        '-c',
-        `
+test('the reviewer configures free-first request fallback for both review ranges', () => {
+  const install = steps.find((step) => step.name === 'Install pinned reviewer');
+  const config = execFileSync(
+    'bash',
+    [
+      '-eo',
+      'pipefail',
+      '-c',
+      `
+    npm() { :; }
     ocr() {
-      trap 'echo flushed; exit 1' TERM
-      echo '429 Too Many Requests {"message":"Rate limit exceeded: '"$REASON"'."}' >&2
-      sleep 2
-      echo finished
+      if [[ "$1" == version ]]; then
+        echo "open-code-review v$OCR_VERSION test"
+      elif [[ "$3" == llm.extra_body ]]; then
+        echo "$4"
+      elif [[ "$3" == llm.model ]]; then
+        [[ "$4" == openrouter/free ]]
+      fi
     }
-    ${review.run}`,
-      ],
-      {
-        timeout: 8000,
-        env: {
-          PATH: process.env.PATH,
-          RUNNER_TEMP: root,
-          GITHUB_OUTPUT: output,
-          REASON: reason,
-        },
-      },
-    ).status;
-  const report = () =>
-    readFileSync(join(root, 'ocr-result.json'), 'utf8').trim();
-  assert.equal(run('free-models-per-minute'), 0);
-  assert.equal(report(), 'finished');
-  assert.equal(readFileSync(output, 'utf8'), '');
-  assert.equal(run('free-models-per-day-high-balance'), 1);
-  assert.equal(report(), 'flushed');
-  assert.equal(readFileSync(output, 'utf8'), 'daily_limit=true\n');
+    ${install.run}`,
+    ],
+    {
+      env: { PATH: process.env.PATH, ...workflow.jobs.review.env },
+      encoding: 'utf8',
+    },
+  );
+  assert.deepEqual(JSON.parse(config.trim().split('\n').at(-1)), {
+    models: [workflow.jobs.review.env.OCR_MODEL, 'deepseek/deepseek-v4-flash'],
+    reasoning_effort: 'low',
+  });
+  assert.doesNotMatch(review.run, /kill |free-models-per-day/);
 });
