@@ -20,12 +20,18 @@ permissions:
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 37
     permissions:
       contents: write
       pull-requests: write
       issues: write
     steps:
+      # The caller cancels superseded runs in its per-PR concurrency group.
+      - name: Wait for follow-up pushes before spending review tokens
+        if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+        shell: bash
+        run: sleep 90
+
       - name: Resolve trusted base and review refs
         id: refs
         shell: bash
@@ -72,7 +78,15 @@ jobs:
           # OpenRouter tries these models in order. Keep the free router first.
           llm_extra_body: '{"models":["openrouter/free","deepseek/deepseek-v4-flash"]}'
           rule: ${{ steps.rules.outputs.rules-path }}
-          # OCR passes and model reasoning are independent controls.
+          # The pinned action passes this guidance to both planning and review.
+          background: >-
+            Aim for at most 8 context-gathering rounds per review group.
+            Start with the supplied diffs. Batch independent reads and searches
+            in one round and read only the relevant line ranges. Reuse evidence
+            across files. Avoid repeating searches or reading the same diff again.
+            At the target, finish outstanding mandatory checks, submit verified
+            findings and call task_done once every assigned file is covered.
+            Never mark an incomplete group complete.
           effort: low
           llm_reasoning_effort: low
           stream_progress: 'true'
@@ -82,6 +96,48 @@ jobs:
           checkpoint_range: 'true'
           full_review: ${{ github.event_name == 'issue_comment' && 'true' || 'false' }}
           resolve_outdated: ${{ github.event.action == 'synchronize' && 'false' || 'true' }}
+
+      - name: Summarize review coverage and usage
+        if: always() && !cancelled() && steps.ocr.outcome != 'skipped'
+        shell: bash
+        env:
+          RANGE_MODE: ${{ steps.ocr.outputs.range_mode }}
+          RANGE_REASON: ${{ steps.ocr.outputs.range_reason }}
+          CHECKPOINT_AFTER: ${{ steps.ocr.outputs.checkpoint_after }}
+        run: |
+          # The pinned action writes one report in runner.temp per invocation.
+          # Only numeric totals and trusted action metadata go to the summary.
+          {
+            echo '### Review coverage and usage'
+            echo
+            printf 'Range — %s (%s)\n\n' "${RANGE_MODE:-unknown}" "${RANGE_REASON:-unknown}"
+            if [[ "$RANGE_REASON" == corrupt_checkpoint ]]; then
+              echo 'The previous summary lacked a readable checkpoint. This can happen after a partial first review.'
+              echo
+            fi
+            if [[ "$RANGE_REASON" == same_head_noop ]]; then
+              echo 'This revision was already reviewed.'
+              exit 0
+            fi
+            if [[ -n "$CHECKPOINT_AFTER" ]]; then
+              echo 'Checkpoint advanced.'
+            else
+              echo 'Checkpoint did not advance. The next push may repeat this work.'
+            fi
+            echo
+            reports=("$RUNNER_TEMP"/ocr-review.????????/ocr-result.json)
+            if [[ ${#reports[@]} != 1 || ! -s "${reports[0]}" ]] || ! jq -er '
+              def count: if type == "number" then tostring else "unavailable" end;
+              .manifest.coverage as $c |
+              select(($c.selected | type) == "array") |
+              "- Coverage — \(($c.completed | length) + ($c.reused | length))/\($c.selected | length) files, \([$c.failed[]? | select(.classification == "timeout")] | length) timed out",
+              "- Model requests — \(.retry_report.total_requests | count), tool calls — \(.tool_calls.total | count)",
+              "- Input tokens — \(.summary.input_tokens | count), including \(.summary.cache_read_tokens | count) cached",
+              "- Output tokens — \(.summary.output_tokens | count)"
+            ' "${reports[0]}"; then
+              echo 'Usage report unavailable.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report incomplete advisory review
         if: steps.ocr.outcome == 'failure'

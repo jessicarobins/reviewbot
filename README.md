@@ -22,20 +22,37 @@ because incomplete reviews are advisory.
 
 ## Review work and diagnostics
 
-The workflow requests one OCR review pass and low reasoning effort from
-models that support it. Within a pass the reviewer can make multiple calls.
-The trusted rules ask it to reuse evidence, limit follow-up searches to open
-questions, and finish after covering the assigned changes and required checks.
-There is no aggregate token cap. The per-task timeout remains 15 minutes.
+On follow-up pushes, the workflow waits 90 seconds before calling OCR.
+Keep the per-PR cancellation group in the caller below so a newer push cancels
+the waiting job. The delay uses runner time but makes no model requests.
+Opening a PR, marking it ready and requesting a manual review skip the delay.
 
-The review step streams OCR progress into the Actions log. Treat logs as
-repository data because they can include file paths, task labels and error
-details. Review artifact uploads remain disabled.
+The workflow requests one review pass and low reasoning effort. Both the
+planner and reviewer receive a target of eight context-gathering rounds per
+group, with independent reads batched together. This is guidance. The pinned
+action does not expose the CLI's `--max-tools` flag, which has a minimum of
+50 rounds. Mandatory checks still apply. The per-task timeout remains 15
+minutes and there is no aggregate token cap.
 
-For the next few runs compare coverage, elapsed time, tool calls and output
-tokens for similarly sized changes. Cached reads are already included in
-OpenRouter prompt tokens. Check for skipped groups before interpreting a drop
-in usage as an improvement.
+### Reading the Actions summary
+
+Compare coverage, elapsed time, model requests, tool calls and tokens on PRs
+of similar size. Cached reads are included in input tokens. A smaller token
+count with more files timing out may indicate less coverage. The summary
+reads numeric fields from the pinned action's temporary report with `jq`.
+It never uploads the report. Logs can include file paths and tool details.
+
+A checkpoint represents a completed review of a commit range. A partial
+first run leaves a summary without a checkpoint. OCR may report this as
+`corrupt_checkpoint` on the next push. A partial later run can retain the
+last valid checkpoint. Changing review guidance changes the configuration
+fingerprint, so existing PRs can receive one full review after rollout.
+
+The pinned action has no per-file checkpoint input. The CLI also requires
+the same base and head commits to resume a session. Reusing a file result
+after another commit would require checking related changes, such as a
+modified caller of an unchanged function. Keep the last complete checkpoint
+until the reviewer can safely invalidate dependent results.
 
 ## Adoption
 
