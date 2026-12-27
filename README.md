@@ -1,41 +1,72 @@
 # Open Code Review reusable workflow
 
 This repository provides an advisory GitHub Actions workflow around the pinned
-`alibaba/open-code-review` action. It reads workflow settings, mandatory review
+`alibaba/open-code-review` CLI and its GitHub comment helper. It reads workflow settings, mandatory review
 rules, skill metadata, skill files, and references from the calling
 repository's trusted default branch. Pull request content is passed to OCR only
 as review input.
 
 ## Review model routing
 
-The [reusable workflow](.github/workflows/review.yml) sends an ordered
-[model list](https://openrouter.ai/docs/guides/routing/model-fallbacks) to
-OpenRouter. It tries `openrouter/free` first. If that route fails, including
-on provider rate limits, OpenRouter can send the review to
-`deepseek/deepseek-v4-flash`. The fallback uses the caller's existing API key
-and can consume paid credits. Check that the key allows that model and has
-a spending limit appropriate for the repository.
+The [workflow](.github/workflows/review.yml) uses only `openrouter/free`
+for both full and incremental reviews. There is no paid fallback. If the
+free route is unavailable, check the Actions summary for incomplete coverage.
 
-No dashboard preset is needed. Account-wide limits or insufficient credits
-can still prevent a review. Check the coverage summary on the pull request
-because incomplete reviews are advisory.
+## Review ranges
+
+The workflow fetches PR commits as Git objects and keeps the trusted base
+checked out. It passes explicit `--from` and `--to` commits to the CLI.
+After preparing the caller’s rules, a separate sparse `actions/checkout`
+fetches only the helper and its package metadata from a pinned upstream
+commit into `.reviewbot-ocr/`. Both checkouts disable persisted credentials.
+The pinned GitHub helper checks the bot author and PR number before reading
+a checkpoint from the review summary. It advances the saved commit only
+after the CLI succeeds, coverage is complete and publication succeeds.
+A newer push during review prevents publication of stale results.
+
+- Initial reviews, reopened PRs, ready-for-review events and authorized
+  manual commands cover the whole PR from its merge base.
+- Follow-up pushes start at the last successfully reviewed commit. An
+  unchanged head skips the model call and keeps the existing summary.
+- A missing or invalid checkpoint, changed base or merge base, rewritten
+  history or changed review policy triggers a full review.
+- The policy fingerprint covers the CLI version, guidance and rules.
+  Model routing is deliberately independent. Bump the policy version when
+  changing other review semantics. Existing checkpoints from the old
+  action trigger one full review on migration.
 
 ## Review work and diagnostics
 
-The workflow requests one OCR review pass and low reasoning effort from
-models that support it. Within a pass the reviewer can make multiple calls.
-The trusted rules ask it to reuse evidence, limit follow-up searches to open
-questions, and finish after covering the assigned changes and required checks.
-There is no aggregate token cap. The per-task timeout remains 15 minutes.
+On follow-up pushes, the workflow waits 90 seconds before calling OCR.
+Keep the per-PR cancellation group in the caller below so a newer push cancels
+the waiting job. The delay uses runner time but makes no model requests.
+Opening a PR, marking it ready and requesting a manual review skip the delay.
 
-The review step streams OCR progress into the Actions log. Treat logs as
-repository data because they can include file paths, task labels and error
-details. Review artifact uploads remain disabled.
+The workflow requests one review pass and low reasoning effort. Both the
+planner and reviewer receive a target of eight context-gathering rounds per
+group, with independent reads batched together. This target is guidance. The CLI enforces its minimum
+supported limit of 50 tool rounds per subtask plus a final submission round. Mandatory checks still apply. The per-task timeout remains 15
+minutes and there is no aggregate token cap.
 
-For the next few runs compare coverage, elapsed time, tool calls and output
-tokens for similarly sized changes. Cached reads are already included in
-OpenRouter prompt tokens. Check for skipped groups before interpreting a drop
-in usage as an improvement.
+### Reading the Actions summary
+
+Compare coverage, elapsed time, model requests, tool calls and tokens on PRs
+of similar size. Cached reads are included in input tokens. A smaller token
+count with more files timing out may indicate less coverage. The summary
+reads numeric fields from the CLI's temporary report with `jq`.
+It never uploads the report. Logs can include file paths and tool details.
+
+A checkpoint represents a completed review of a commit range. A partial
+first run leaves a summary without a checkpoint. OCR may report this as
+`corrupt_checkpoint` on the next push. A partial later run can retain the
+last valid checkpoint. Changing review guidance changes the configuration
+fingerprint, so existing PRs can receive one full review after rollout.
+
+The checkpoint covers the entire selected range. The CLI also requires
+the same base and head commits to resume a session. Reusing a file result
+after another commit would require checking related changes, such as a
+modified caller of an unchanged function. Keep the last complete checkpoint
+until the reviewer can safely invalidate dependent results.
 
 ## Adoption
 
@@ -126,9 +157,12 @@ base-branch paths.
 - PR reviews and authorized `/review` or `/open-code-review` requests.
 - Trusted default-branch checkout; PR code is read as a diff, never executed.
 - Partial OCR failures are advisory and reported in the Actions summary.
-- Incremental reviews, checkpoints, review concurrency, and outdated-thread
-  resolution behavior match the source lineaday workflow.
+- Two concurrent review tasks and deduplicated inline comments. Follow-up
+  pushes leave review threads open for human resolution.
 
 ## Local checks
 
 Run `npm install`, `npm run lint`, `npm run format:check`, and `npm test`.
+Workflow tests use Git, Bash and jq. They reproduce the pinned sparse
+checkout from GitHub and exercise the helper against a synthetic
+Git history and a mock GitHub API. No provider key is needed.

@@ -20,12 +20,30 @@ permissions:
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 37
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       issues: write
+    env:
+      OCR_MODEL: openrouter/free
+      OCR_HELPER: .reviewbot-ocr/scripts/github-actions/post-review-comments.js
+      OCR_VERSION: '1.14.9'
+      REVIEW_GUIDANCE: >-
+        Aim for at most 8 context-gathering rounds per review group.
+        Start with the supplied diffs. Batch independent reads and searches
+        in one round and read only the relevant line ranges. Reuse evidence
+        across files. Avoid repeating searches or reading the same diff again.
+        At the target, finish outstanding mandatory checks, submit verified
+        findings and call task_done once every assigned file is covered.
+        Never mark an incomplete group complete.
     steps:
+      # The caller cancels superseded runs in its per-PR concurrency group.
+      - name: Wait for follow-up pushes before spending review tokens
+        if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+        shell: bash
+        run: sleep 90
+
       - name: Resolve trusted base and review refs
         id: refs
         shell: bash
@@ -48,6 +66,7 @@ jobs:
         with:
           repository: ${{ github.repository }}
           ref: ${{ steps.refs.outputs.base }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Prepare trusted project rules and skill catalog
@@ -56,38 +75,190 @@ jobs:
         with:
           mandatory-rule-paths: ${{ inputs.mandatory_rule_paths }}
 
+      - name: Check out pinned OCR checkpoint and comment helper
+        id: helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alibaba/open-code-review
+          ref: 90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
+          path: .reviewbot-ocr
+          persist-credentials: false
+          # Keep the helper's CommonJS package boundary even in ESM projects.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /package.json
+            /scripts/github-actions/post-review-comments.js
+
+      - name: Install pinned reviewer
+        shell: bash
+        env:
+          OCR_NO_UPDATE: '1'
+        run: |
+          npm install -g "@alibaba-group/open-code-review@$OCR_VERSION"
+          ocr version | grep -F "open-code-review v$OCR_VERSION "
+          ocr config set llm.url https://openrouter.ai/api/v1/chat/completions
+          ocr config set llm.model "$OCR_MODEL"
+          ocr config set llm.protocol openai
+          ocr config set llm.use_anthropic false
+          ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
+          ocr config set llm.extra_body '{"reasoning_effort":"low"}'
+          ocr config set language English
+
+      - name: Fetch PR objects and compute merge base
+        id: history
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.refs.outputs.head }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
+          [[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]] || { echo "PR head changed"; exit 1; }
+          merge_base=$(git merge-base HEAD "$HEAD_SHA")
+          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
+
+      - name: Choose review range
+        id: range
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BASE_REF: ${{ steps.refs.outputs.base }}
+          HEAD_SHA: ${{ steps.refs.outputs.head }}
+          MERGE_BASE: ${{ steps.history.outputs.merge_base }}
+          RULES_PATH: ${{ steps.rules.outputs.rules-path }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { spawnSync } = require('node:child_process');
+            const { createHash } = require('node:crypto');
+            const { readCheckpointComment, resolveCheckpointRange } =
+              require(process.env.GITHUB_WORKSPACE + '/' + process.env.OCR_HELPER);
+            const { BASE_REF, HEAD_SHA, MERGE_BASE, RULES_PATH, OCR_VERSION, REVIEW_GUIDANCE } = process.env;
+            const local = '.opencodereview/rule.json';
+            // Invalidate on changes to review policy, independently of model routing.
+            const fingerprint = createHash('sha256').update(JSON.stringify([
+              'reviewbot-v1', OCR_VERSION, REVIEW_GUIDANCE, fs.readFileSync(RULES_PATH, 'utf8'),
+              fs.existsSync(local) ? fs.readFileSync(local, 'utf8') : null
+            ])).digest('hex');
+            const common = { github, ...context.repo, prNumber: context.issue.number,
+              appSlug: 'github-actions', log: core.info };
+            const read = await readCheckpointComment(common);
+            const range = await resolveCheckpointRange({
+              ...common, read, enabled: true, fingerprint, baseRef: BASE_REF,
+              mergeBase: MERGE_BASE, headSha: HEAD_SHA,
+              fullReview: context.eventName === 'issue_comment',
+              eventAction: context.payload.action,
+              isAncestor: (before, after) => spawnSync('git', ['merge-base', '--is-ancestor', before, after]).status,
+            });
+            core.setOutput('from', range.mode === 'checkpoint' ? range.from : MERGE_BASE);
+            core.setOutput('mode', range.mode);
+            core.setOutput('reason', range.reason);
+            core.setOutput('carry', read.raw);
+            core.setOutput('fingerprint', fingerprint);
+            core.info('Review scope: ' + range.mode + ' (' + range.reason + ')');
+
       - name: Review pull request
         id: ocr
+        if: steps.range.outputs.reason != 'same_head_noop'
         continue-on-error: true
-        uses: alibaba/open-code-review@90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
+        shell: bash
+        env:
+          OCR_LLM_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
+          OCR_NO_UPDATE: '1'
+          RANGE_FROM: ${{ steps.range.outputs.from }}
+          RANGE_TO: ${{ steps.refs.outputs.head }}
+          RULES_PATH: ${{ steps.rules.outputs.rules-path }}
+        run: |
+          ocr review --from "$RANGE_FROM" --to "$RANGE_TO" \
+            --format json --effort low --timeout 15 --max-tools 50 --concurrency 2 \
+            --rule "$RULES_PATH" --background "$REVIEW_GUIDANCE" \
+            > "$RUNNER_TEMP/ocr-result.json" 2> "$RUNNER_TEMP/ocr-stderr.log"
+
+      - name: Publish findings and preserve the last complete checkpoint
+        id: post
+        if: "!cancelled() && (steps.ocr.outcome == 'success' || steps.ocr.outcome == 'failure')"
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BASE_REF: ${{ steps.refs.outputs.base }}
+          MERGE_BASE: ${{ steps.history.outputs.merge_base }}
+          RANGE_FROM: ${{ steps.range.outputs.from }}
+          RANGE_TO: ${{ steps.refs.outputs.head }}
+          RANGE_MODE: ${{ steps.range.outputs.mode }}
+          CARRY: ${{ steps.range.outputs.carry }}
+          FINGERPRINT: ${{ steps.range.outputs.fingerprint }}
+          OUTCOME: ${{ steps.ocr.outcome }}
         with:
-          ocr_version: '1.14.9'
-          base_ref: ${{ steps.refs.outputs.base }}
-          head_sha: ${{ steps.refs.outputs.head }}
-          llm_url: https://openrouter.ai/api/v1/chat/completions
-          llm_auth_token: ${{ secrets.OPENROUTER_API_KEY }}
-          llm_model: openrouter/free
-          llm_protocol: openai
-          llm_use_anthropic: 'false'
-          # OpenRouter tries these models in order. Keep the free router first.
-          llm_extra_body: '{"models":["openrouter/free","deepseek/deepseek-v4-flash"]}'
-          rule: ${{ steps.rules.outputs.rules-path }}
-          # OCR passes and model reasoning are independent controls.
-          effort: low
-          llm_reasoning_effort: low
-          stream_progress: 'true'
-          review_concurrency: '2'
-          upload_artifacts: 'false'
-          incremental: 'true'
-          checkpoint_range: 'true'
-          full_review: ${{ github.event_name == 'issue_comment' && 'true' || 'false' }}
-          resolve_outdated: ${{ github.event.action == 'synchronize' && 'false' || 'true' }}
+          script: |
+            const fs = require('node:fs');
+            const { RUNNER_TEMP, BASE_REF, MERGE_BASE, RANGE_FROM, RANGE_TO, RANGE_MODE,
+              CARRY, FINGERPRINT, OUTCOME } = process.env;
+            const { runPostReviewComments } = require(process.env.GITHUB_WORKSPACE + '/' + process.env.OCR_HELPER);
+            const resultPath = RUNNER_TEMP + '/ocr-result.json';
+            const raw = fs.readFileSync(resultPath, 'utf8');
+            if (!raw.trim() && OUTCOME === 'failure') return;
+            const { manifest } = JSON.parse(raw);
+            if (manifest?.input?.resolved_head !== RANGE_TO || manifest.input.resolved_base !== RANGE_FROM)
+              throw new Error('Reviewer did not confirm the requested range');
+            const { data: pr } = await github.rest.pulls.get({...context.repo, pull_number: context.issue.number});
+            if (pr.head.sha !== RANGE_TO || pr.base.ref !== BASE_REF) {
+              core.warning('PR changed during review. Skipping stale results.');
+              return;
+            }
+            await runPostReviewComments({
+              github, context, core, fs, resultPath, stderrPath: RUNNER_TEMP + '/ocr-stderr.log',
+              reviewExitCode: OUTCOME === 'success' ? 0 : 1, incremental: true,
+              stickySummary: true, appSlug: 'github-actions', checkpointEnabled: true,
+              checkpointCarry: CARRY, checkpointBaseRef: BASE_REF, checkpointMergeBase: MERGE_BASE,
+              checkpointFingerprint: FINGERPRINT, rangeMode: RANGE_MODE, rangeFrom: RANGE_FROM,
+              rangeTo: RANGE_TO, resolveOutdated: context.payload.action === 'synchronize' ? 'false' : 'true',
+            });
+
+      - name: Summarize review coverage and usage
+        if: always() && !cancelled() && steps.range.outcome == 'success'
+        shell: bash
+        env:
+          RANGE_MODE: ${{ steps.range.outputs.mode }}
+          RANGE_REASON: ${{ steps.range.outputs.reason }}
+          CHECKPOINT_AFTER: ${{ steps.post.outputs.checkpoint_after }}
+        run: |
+          # Only numeric totals and trusted action metadata go to the summary.
+          {
+            echo '### Review coverage and usage'
+            echo
+            printf 'Range — %s (%s)\n\n' "${RANGE_MODE:-unknown}" "${RANGE_REASON:-unknown}"
+            if [[ "$RANGE_REASON" == corrupt_checkpoint ]]; then
+              echo 'The previous summary lacked a readable checkpoint. This can happen after a partial first review.'
+              echo
+            fi
+            if [[ "$RANGE_REASON" == same_head_noop ]]; then
+              echo 'This revision was already reviewed.'
+              exit 0
+            fi
+            if [[ -n "$CHECKPOINT_AFTER" ]]; then
+              echo 'Checkpoint advanced.'
+            else
+              echo 'Checkpoint did not advance. The next push may repeat this work.'
+            fi
+            echo
+            report="$RUNNER_TEMP/ocr-result.json"
+            if [[ ! -s "$report" ]] || ! jq -er '
+              def count: if type == "number" then tostring else "unavailable" end;
+              .manifest.coverage as $c |
+              select(($c.selected | type) == "array") |
+              "- Coverage — \(($c.completed | length) + ($c.reused | length))/\($c.selected | length) files, \([$c.failed[]? | select(.classification == "timeout")] | length) timed out",
+              "- Model requests — \(.retry_report.total_requests | count), tool calls — \(.tool_calls.total | count)",
+              "- Input tokens — \(.summary.input_tokens | count), including \(.summary.cache_read_tokens | count) cached",
+              "- Output tokens — \(.summary.output_tokens | count)"
+            ' "$report"; then
+              echo 'Usage report unavailable.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report incomplete advisory review
         if: steps.ocr.outcome == 'failure'
         shell: bash
         run: |
-          echo "::warning::Open Code Review failed or returned a partial review. See the review step for details."
+          echo "::warning::Open Code Review failed or returned a partial review. Check the coverage summary."
           printf '%s\n' '### Advisory review incomplete' '' \
-            'Open Code Review failed or returned a partial review. See the review step and PR comments for available findings and coverage.' \
+            'Open Code Review failed or returned a partial review. Check the usage summary and PR comments for available findings and coverage.' \
             >> "$GITHUB_STEP_SUMMARY"
