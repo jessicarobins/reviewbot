@@ -20,6 +20,23 @@ No dashboard preset is needed. Account-wide limits or insufficient credits
 can still prevent a review. Check the coverage summary on the pull request
 because incomplete reviews are advisory.
 
+## Review work and diagnostics
+
+The workflow requests one OCR review pass and low reasoning effort from
+models that support it. Within a pass the reviewer can make multiple calls.
+The trusted rules ask it to reuse evidence, limit follow-up searches to open
+questions, and finish after covering the assigned changes and required checks.
+There is no aggregate token cap. The per-task timeout remains 15 minutes.
+
+The review step streams OCR progress into the Actions log. Treat logs as
+repository data because they can include file paths, task labels and error
+details. Review artifact uploads remain disabled.
+
+For the next few runs compare coverage, elapsed time, tool calls and output
+tokens for similarly sized changes. Cached reads are already included in
+OpenRouter prompt tokens. Check for skipped groups before interpreting a drop
+in usage as an improvement.
+
 ## Adoption
 
 1. Add the caller workflow below and use the moving `@v1` channel. Configure

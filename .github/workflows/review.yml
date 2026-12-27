@@ -52,7 +52,7 @@ jobs:
 
       - name: Prepare trusted project rules and skill catalog
         id: rules
-        uses: jessicarobins/reviewbot/.github/actions/prepare-review-rules@ddfddce557a6c7eb0b685d3c6f2316027b06688c
+        uses: jessicarobins/reviewbot/.github/actions/prepare-review-rules@3f913e820009640f44732d0182a7b01ba53ab74b
         with:
           mandatory-rule-paths: ${{ inputs.mandatory_rule_paths }}
 
@@ -72,7 +72,10 @@ jobs:
           # OpenRouter tries these models in order. Keep the free router first.
           llm_extra_body: '{"models":["openrouter/free","deepseek/deepseek-v4-flash"]}'
           rule: ${{ steps.rules.outputs.rules-path }}
+          # OCR passes and model reasoning are independent controls.
           effort: low
+          llm_reasoning_effort: low
+          stream_progress: 'true'
           review_concurrency: '2'
           upload_artifacts: 'false'
           incremental: 'true'
