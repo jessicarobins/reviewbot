@@ -361,7 +361,14 @@ test('the reviewer configures free-first request fallback for both review ranges
   );
   assert.deepEqual(JSON.parse(config.trim().split('\n').at(-1)), {
     models: [workflow.jobs.review.env.OCR_MODEL, 'deepseek/deepseek-v4-flash'],
-    reasoning_effort: 'low',
+    reasoning: { enabled: false },
   });
   assert.doesNotMatch(review.run, /kill |free-models-per-day/);
+});
+
+test('four review groups share the same job deadline and retain their individual timeouts', () => {
+  assert.equal(workflow.jobs.review['timeout-minutes'], 37);
+  assert.match(review.run, /--concurrency 4\b/);
+  assert.match(review.run, /--timeout 15\b/);
+  assert.match(review.run, /--effort low\b/);
 });
