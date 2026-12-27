@@ -11,6 +11,11 @@ as review input.
 The [workflow](.github/workflows/review.yml) uses only `openrouter/free`
 for both full and incremental reviews. There is no paid fallback. If the
 free route is unavailable, check the Actions summary for incomplete coverage.
+OpenRouter counts requests across free models. Switching to a different free
+model cannot restore an exhausted daily allowance. When OCR logs the daily
+free quota error, the workflow interrupts remaining work and lets OCR emit
+its report. Temporary throttling retains normal retries. Request a fresh
+review with `/review` after the quota resets.
 
 ## Review ranges
 
@@ -37,7 +42,7 @@ A newer push during review prevents publication of stale results.
 
 ## Review work and diagnostics
 
-On follow-up pushes, the workflow waits 90 seconds before calling OCR.
+On follow-up pushes, the workflow waits 180 seconds before calling OCR.
 Keep the per-PR cancellation group in the caller below so a newer push cancels
 the waiting job. The delay uses runner time but makes no model requests.
 Opening a PR, marking it ready and requesting a manual review skip the delay.
@@ -156,7 +161,9 @@ base-branch paths.
 
 - PR reviews and authorized `/review` or `/open-code-review` requests.
 - Trusted default-branch checkout; PR code is read as a diff, never executed.
-- Partial OCR failures are advisory and reported in the Actions summary.
+- Partial reviews with coverage remain advisory. A failed review covering
+  zero files fails the check. The summary counts failed HTTP attempts
+  without publishing raw provider messages.
 - Two concurrent review tasks and deduplicated inline comments. Follow-up
   pushes leave review threads open for human resolution.
 

@@ -42,7 +42,7 @@ jobs:
       - name: Wait for follow-up pushes before spending review tokens
         if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
         shell: bash
-        run: sleep 90
+        run: sleep 180
 
       - name: Resolve trusted base and review refs
         id: refs
@@ -169,10 +169,24 @@ jobs:
           RANGE_TO: ${{ steps.refs.outputs.head }}
           RULES_PATH: ${{ steps.rules.outputs.rules-path }}
         run: |
+          log="$RUNNER_TEMP/ocr-stderr.log"
           ocr review --from "$RANGE_FROM" --to "$RANGE_TO" \
             --format json --effort low --timeout 15 --max-tools 50 --concurrency 2 \
             --rule "$RULES_PATH" --background "$REVIEW_GUIDANCE" \
-            > "$RUNNER_TEMP/ocr-result.json" 2> "$RUNNER_TEMP/ocr-stderr.log"
+            > "$RUNNER_TEMP/ocr-result.json" 2> "$log" &
+          pid=$!
+          # OCR retries a rejected request internally. Once the daily quota is
+          # gone, interrupt gracefully so it can report any completed groups.
+          while kill -0 "$pid" 2>/dev/null; do
+            sleep 1
+            if grep -Fq '429 Too Many Requests {"message":"Rate limit exceeded: free-models-per-day' "$log"; then
+              echo 'daily_limit=true' >> "$GITHUB_OUTPUT"
+              kill -TERM "$pid" 2>/dev/null || true
+              wait "$pid" || true
+              exit 1
+            fi
+          done
+          wait "$pid"
 
       - name: Publish findings and preserve the last complete checkpoint
         id: post
@@ -247,6 +261,9 @@ jobs:
               select(($c.selected | type) == "array") |
               "- Coverage — \(($c.completed | length) + ($c.reused | length))/\($c.selected | length) files, \([$c.failed[]? | select(.classification == "timeout")] | length) timed out",
               "- Model requests — \(.retry_report.total_requests | count), tool calls — \(.tool_calls.total | count)",
+              ([.retry_report.requests[]?.attempts[]?.status_code |
+                select(type == "number" and . >= 400 and . <= 599)] |
+                group_by(.)[] | "- HTTP \(.[0]) failed attempts — \(length)"),
               "- Input tokens — \(.summary.input_tokens | count), including \(.summary.cache_read_tokens | count) cached",
               "- Output tokens — \(.summary.output_tokens | count)"
             ' "$report"; then
@@ -254,11 +271,25 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Report incomplete advisory review
-        if: steps.ocr.outcome == 'failure'
+      - name: Report incomplete review
+        if: "!cancelled() && steps.ocr.outcome == 'failure'"
         shell: bash
+        env:
+          DAILY_LIMIT: ${{ steps.ocr.outputs.daily_limit }}
         run: |
-          echo "::warning::Open Code Review failed or returned a partial review. Check the coverage summary."
-          printf '%s\n' '### Advisory review incomplete' '' \
-            'Open Code Review failed or returned a partial review. Check the usage summary and PR comments for available findings and coverage.' \
-            >> "$GITHUB_STEP_SUMMARY"
+          report="$RUNNER_TEMP/ocr-result.json"
+          message='Open Code Review failed. Check coverage and retry with /review.'
+          if [[ "$DAILY_LIMIT" == true ]]; then
+            message='OpenRouter daily free quota exhausted (HTTP 429). Request /review after the quota resets.'
+          elif jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 429)' "$report" >/dev/null 2>&1; then
+            message='OpenRouter rate limited requests (HTTP 429). Retry later with /review.'
+          elif jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 401)' "$report" >/dev/null 2>&1; then
+            message='OpenRouter rejected authentication (HTTP 401). Check the configured key.'
+          fi
+          echo "### $message" >> "$GITHUB_STEP_SUMMARY"
+          if jq -e '(.manifest.coverage | (.completed + .reused) | length) > 0' "$report" >/dev/null 2>&1; then
+            echo "::warning::Partial coverage. $message"
+          else
+            echo "::error::$message"
+            exit 1
+          fi

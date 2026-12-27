@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,7 +22,7 @@ test('only follow-up pushes wait before any review work', () => {
     first.if,
     "github.event_name == 'pull_request_target' && github.event.action == 'synchronize'",
   );
-  assert.equal(first.run, 'sleep 90');
+  assert.equal(first.run, 'sleep 180');
   assert.match(review.run, /--from "\$RANGE_FROM" --to "\$RANGE_TO"/);
 });
 
@@ -294,4 +294,84 @@ test('the last fully published SHA survives partial reviews and model changes', 
   assert.equal((await range()).reason, 'not_ancestor');
   writeFileSync(env.RULES_PATH, '{"rules":[]}');
   assert.equal((await range()).reason, 'config_changed');
+});
+
+test('failed reviews distinguish quota, temporary throttling and invalid credentials without exposing provider data', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'review-failure-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (code, daily, completed = []) => {
+    const report = {
+      manifest: { coverage: { selected: [{}, {}], completed, reused: [] } },
+      retry_report: {
+        requests: [
+          { attempts: [{ status_code: code, request_id: 'private-id' }] },
+        ],
+      },
+    };
+    writeFileSync(join(root, 'ocr-result.json'), JSON.stringify(report));
+    const { status, stdout } = spawnSync(
+      'bash',
+      ['-eo', 'pipefail', '-c', steps.at(-1).run],
+      {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          RUNNER_TEMP: root,
+          GITHUB_STEP_SUMMARY: join(root, 'summary'),
+          DAILY_LIMIT: String(daily),
+        },
+      },
+    );
+    assert.equal(status, completed.length ? 0 : 1);
+    assert.doesNotMatch(stdout, /private-id/);
+    const summary = summarize(t, report);
+    assert.match(summary, new RegExp('HTTP ' + code + ' failed attempts — 1'));
+    assert.doesNotMatch(summary, /private-id/);
+    return stdout;
+  };
+  assert.match(run(429, true), /::error::.*daily free quota/);
+  assert.match(run(429, false), /::error::.*rate limited/);
+  assert.match(run(401, false), /::error::.*authentication/);
+  assert.match(run(503, false, [{}]), /::warning::Partial coverage/);
+});
+
+test('only daily exhaustion interrupts the reviewer and allows it to flush results', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'review-stop-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const output = join(root, 'outputs');
+  writeFileSync(output, '');
+  const run = (reason) =>
+    spawnSync(
+      'bash',
+      [
+        '-eo',
+        'pipefail',
+        '-c',
+        `
+    ocr() {
+      trap 'echo flushed; exit 1' TERM
+      echo '429 Too Many Requests {"message":"Rate limit exceeded: '"$REASON"'."}' >&2
+      sleep 2
+      echo finished
+    }
+    ${review.run}`,
+      ],
+      {
+        timeout: 8000,
+        env: {
+          PATH: process.env.PATH,
+          RUNNER_TEMP: root,
+          GITHUB_OUTPUT: output,
+          REASON: reason,
+        },
+      },
+    ).status;
+  const report = () =>
+    readFileSync(join(root, 'ocr-result.json'), 'utf8').trim();
+  assert.equal(run('free-models-per-minute'), 0);
+  assert.equal(report(), 'finished');
+  assert.equal(readFileSync(output, 'utf8'), '');
+  assert.equal(run('free-models-per-day-high-balance'), 1);
+  assert.equal(report(), 'flushed');
+  assert.equal(readFileSync(output, 'utf8'), 'daily_limit=true\n');
 });
