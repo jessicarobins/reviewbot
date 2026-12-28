@@ -45,7 +45,8 @@ Keep the per-PR cancellation group in the caller below so a newer push cancels
 the waiting job. The delay uses runner time but makes no model requests.
 Opening a PR, marking it ready and requesting a manual review skip the delay.
 
-The workflow asks OpenRouter to disable model reasoning. OCR still plans
+The workflow requests low reasoning effort for both routes. Mistral rejects
+requests that disable reasoning. OCR still plans
 larger changes and runs one review pass. Up to four groups can run at once.
 Each group gets 15 minutes for planning and review within the 37-minute
 job deadline.
