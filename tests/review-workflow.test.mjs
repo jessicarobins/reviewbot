@@ -16,11 +16,11 @@ const workflow = load(
 const steps = workflow.jobs.review.steps;
 const review = steps.find((step) => step.id === 'ocr');
 
-test('only follow-up pushes wait before any review work', () => {
+test('only standard follow-up pushes wait before any review work', () => {
   const first = steps[0];
   assert.equal(
     first.if,
-    "github.event_name == 'pull_request_target' && github.event.action == 'synchronize'",
+    "github.event.action == 'synchronize' && github.event_name == 'pull_request_target' && !inputs.slim_automatic_reviews",
   );
   assert.equal(first.run, 'sleep 180');
   assert.match(review.run, /--from "\$RANGE_FROM" --to "\$RANGE_TO"/);
@@ -132,6 +132,106 @@ const execute = async (id, github, context, env) => {
   return outputs;
 };
 
+test('only successful CI for one current, open, ready PR resolves review refs', async () => {
+  const pr = {
+    number: 4,
+    state: 'open',
+    draft: false,
+    head: { sha: 'a'.repeat(40), ref: 'feature', repo: { id: 12 } },
+    base: { ref: 'main' },
+  };
+  const run = {
+    event: 'pull_request',
+    conclusion: 'success',
+    actor: { type: 'User' },
+    head_sha: pr.head.sha,
+    head_repository: pr.head.repo,
+    head_branch: pr.head.ref,
+    pull_requests: [pr],
+  };
+  const resolve = (changes = {}, live = pr) =>
+    execute(
+      'refs',
+      {
+        rest: {
+          pulls: {
+            get: async ({ pull_number }) => {
+              assert.equal(pull_number, 4);
+              return { data: live };
+            },
+          },
+        },
+      },
+      {
+        eventName: 'workflow_run',
+        payload: { workflow_run: { ...run, ...changes } },
+      },
+      {},
+    );
+  assert.deepEqual(await resolve(), {
+    number: 4,
+    base: 'main',
+    head: pr.head.sha,
+  });
+  for (const change of [
+    { event: 'push' },
+    { conclusion: 'failure' },
+    { conclusion: 'cancelled' },
+    { actor: { type: 'Bot' } },
+    { pull_requests: [] },
+    { pull_requests: [pr, pr] },
+    { head_sha: 'b'.repeat(40) },
+    { head_repository: { id: 44 } },
+    { head_branch: 'other' },
+  ])
+    assert.deepEqual(await resolve(change), {});
+  for (const change of [
+    { state: 'closed' },
+    { draft: true },
+    { base: { ref: 'other' } },
+    { head: { ...pr.head, sha: 'c'.repeat(40) } },
+  ])
+    assert.deepEqual(await resolve({}, { ...pr, ...change }), {});
+  assert.match(review.if, /steps.range.outcome == 'success'/);
+});
+
+test('manual commands resolve the live PR and direct callers retain the event head', async () => {
+  const pr = {
+    number: 9,
+    head: { sha: 'a'.repeat(40) },
+    base: { ref: 'main' },
+  };
+  const expected = { number: 9, head: pr.head.sha, base: 'main' };
+  const github = {
+    rest: {
+      pulls: {
+        get: async ({ pull_number }) => {
+          assert.equal(pull_number, 9);
+          return { data: pr };
+        },
+      },
+    },
+  };
+  assert.deepEqual(
+    await execute(
+      'refs',
+      github,
+      { eventName: 'issue_comment', issue: { number: 9 }, payload: {} },
+      {},
+    ),
+    expected,
+  );
+  assert.deepEqual(
+    await execute(
+      'refs',
+      {},
+      { eventName: 'pull_request_target', payload: { pull_request: pr } },
+      {},
+    ),
+    expected,
+  );
+});
+
 test('the last fully published SHA survives partial reviews and model changes', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'review-flow-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -196,7 +296,12 @@ test('the last fully published SHA survives partial reviews and model changes', 
     rest: {
       pulls: {
         get: async () => ({
-          data: { head: { sha: head }, base: { ref: 'main' } },
+          data: {
+            state: 'open',
+            draft: false,
+            head: { sha: head },
+            base: { ref: 'main' },
+          },
         }),
       },
       issues: {
@@ -218,6 +323,7 @@ test('the last fully published SHA survives partial reviews and model changes', 
     ...workflow.jobs.review.env,
     GITHUB_WORKSPACE: root,
     RUNNER_TEMP: root,
+    PR_NUMBER: '4',
     BASE_REF: 'main',
     MERGE_BASE: base,
     RULES_PATH: join(root, 'rules.json'),
@@ -273,6 +379,10 @@ test('the last fully published SHA survives partial reviews and model changes', 
   comment.user = { type: 'User', login: 'untrusted' };
   assert.equal((await range()).reason, 'author_unverified');
   comment.user = { type: 'Bot', login: 'github-actions[bot]' };
+  // workflow_run lacks context.issue.number. Check both the range and posting helper.
+  context.eventName = 'workflow_run';
+  context.payload.action = 'completed';
+  delete context.issue;
   head = second;
   env.OCR_MODEL = 'different-test-model';
   const delta = await range();
@@ -367,8 +477,22 @@ test('the reviewer configures free-first request fallback for both review ranges
 });
 
 test('four review groups share the same job deadline and retain their individual timeouts', () => {
-  assert.equal(workflow.jobs.review['timeout-minutes'], 37);
+  assert.equal(
+    workflow.on.workflow_call.inputs.slim_automatic_reviews.default,
+    false,
+  );
+  const automatic =
+    "inputs.slim_automatic_reviews && github.event_name != 'issue_comment'";
+  assert.equal(
+    workflow.jobs.review['runs-on'],
+    `\${{ ${automatic} && 'ubuntu-slim' || 'ubuntu-latest' }}`,
+  );
+  assert.equal(
+    workflow.jobs.review['timeout-minutes'],
+    `\${{ ${automatic} && 15 || 37 }}`,
+  );
+  assert.equal(review.env.GROUP_TIMEOUT, `\${{ ${automatic} && 10 || 15 }}`);
   assert.match(review.run, /--concurrency 4\b/);
-  assert.match(review.run, /--timeout 15\b/);
+  assert.match(review.run, /--timeout "\$GROUP_TIMEOUT"/);
   assert.match(review.run, /--effort low\b/);
 });

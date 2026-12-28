@@ -3,6 +3,10 @@ name: Reusable Open Code Review
 on:
   workflow_call:
     inputs:
+      slim_automatic_reviews:
+        description: Run automatic PR reviews immediately on ubuntu-slim. Manual reviews keep the full time budget.
+        type: boolean
+        default: false
       mandatory_rule_paths:
         description: Newline-separated mandatory rule files in the caller's trusted base branch.
         required: false
@@ -19,8 +23,8 @@ permissions:
 
 jobs:
   review:
-    runs-on: ubuntu-latest
-    timeout-minutes: 37
+    runs-on: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 'ubuntu-slim' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 15 || 37 }}
     permissions:
       contents: read
       pull-requests: write
@@ -40,28 +44,45 @@ jobs:
     steps:
       # The caller cancels superseded runs in its per-PR concurrency group.
       - name: Wait for follow-up pushes before spending review tokens
-        if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+        if: github.event.action == 'synchronize' && github.event_name == 'pull_request_target' && !inputs.slim_automatic_reviews
         shell: bash
         run: sleep 180
 
       - name: Resolve trusted base and review refs
         id: refs
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.issue.number }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [ "$EVENT_NAME" = "issue_comment" ]; then
-            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
-              --jq '"base=\(.base.ref)\nhead=\(.head.sha)"' >> "$GITHUB_OUTPUT"
-          else
-            printf 'base=%s\nhead=%s\n' "$BASE_REF" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
-          fi
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { eventName, payload } = context;
+            let pr = payload.pull_request;
+            if (eventName === 'workflow_run') {
+              // Use only GitHub's run metadata and live PR, never CI artifacts or PR code.
+              const run = payload.workflow_run;
+              const [link] = run.pull_requests || [];
+              if (run.event !== 'pull_request' || run.conclusion !== 'success' ||
+                  run.actor?.type !== 'User' || !link?.number || run.pull_requests.length !== 1 ||
+                  link.head.sha !== run.head_sha) {
+                core.info('Skipping CI run without a single matching successful PR.');
+                return;
+              }
+              ({ data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: link.number }));
+              if (pr.state !== 'open' || pr.draft || pr.head.sha !== run.head_sha ||
+                  pr.head.repo?.id !== run.head_repository?.id || pr.head.ref !== run.head_branch ||
+                  pr.base.ref !== link.base.ref) {
+                core.info('Skipping draft, closed or superseded PR.');
+                return;
+              }
+            } else if (eventName === 'issue_comment') {
+              ({ data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number }));
+            } else if (eventName !== 'pull_request_target') {
+              throw new Error('Unsupported review event');
+            }
+            core.setOutput('number', pr.number);
+            core.setOutput('base', pr.base.ref);
+            core.setOutput('head', pr.head.sha);
 
       - name: Checkout trusted caller base branch
+        if: steps.refs.outputs.number != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository }}
@@ -70,12 +91,14 @@ jobs:
           persist-credentials: false
 
       - name: Prepare trusted project rules and skill catalog
+        if: steps.refs.outputs.number != ''
         id: rules
         uses: jessicarobins/reviewbot/.github/actions/prepare-review-rules@ed677c74d89be1cf035995044f742204f872130c
         with:
           mandatory-rule-paths: ${{ inputs.mandatory_rule_paths }}
 
       - name: Check out pinned OCR checkpoint and comment helper
+        if: steps.refs.outputs.number != ''
         id: helper
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,6 +113,7 @@ jobs:
             /scripts/github-actions/post-review-comments.js
 
       - name: Install pinned reviewer
+        if: steps.refs.outputs.number != ''
         shell: bash
         env:
           OCR_NO_UPDATE: '1'
@@ -106,11 +130,12 @@ jobs:
           ocr config set language English
 
       - name: Fetch PR objects and compute merge base
+        if: steps.refs.outputs.number != ''
         id: history
         shell: bash
         env:
           HEAD_SHA: ${{ steps.refs.outputs.head }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          PR_NUMBER: ${{ steps.refs.outputs.number }}
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
@@ -120,9 +145,11 @@ jobs:
           echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
 
       - name: Choose review range
+        if: steps.refs.outputs.number != ''
         id: range
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          PR_NUMBER: ${{ steps.refs.outputs.number }}
           BASE_REF: ${{ steps.refs.outputs.base }}
           HEAD_SHA: ${{ steps.refs.outputs.head }}
           MERGE_BASE: ${{ steps.history.outputs.merge_base }}
@@ -141,7 +168,7 @@ jobs:
               'reviewbot-v1', OCR_VERSION, REVIEW_GUIDANCE, fs.readFileSync(RULES_PATH, 'utf8'),
               fs.existsSync(local) ? fs.readFileSync(local, 'utf8') : null
             ])).digest('hex');
-            const common = { github, ...context.repo, prNumber: context.issue.number,
+            const common = { github, ...context.repo, prNumber: Number(process.env.PR_NUMBER),
               appSlug: 'github-actions', log: core.info };
             const read = await readCheckpointComment(common);
             const range = await resolveCheckpointRange({
@@ -160,10 +187,12 @@ jobs:
 
       - name: Review pull request
         id: ocr
-        if: steps.range.outputs.reason != 'same_head_noop'
+        if: steps.range.outcome == 'success' && steps.range.outputs.reason != 'same_head_noop'
         continue-on-error: true
         shell: bash
         env:
+          # Leave time for setup and publishing partial coverage on the 15-minute runner.
+          GROUP_TIMEOUT: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 10 || 15 }}
           OCR_LLM_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
           OCR_NO_UPDATE: '1'
           RANGE_FROM: ${{ steps.range.outputs.from }}
@@ -171,7 +200,7 @@ jobs:
           RULES_PATH: ${{ steps.rules.outputs.rules-path }}
         run: |
           ocr review --from "$RANGE_FROM" --to "$RANGE_TO" \
-            --format json --effort low --timeout 15 --max-tools 50 --concurrency 4 \
+            --format json --effort low --timeout "$GROUP_TIMEOUT" --max-tools 50 --concurrency 4 \
             --rule "$RULES_PATH" --background "$REVIEW_GUIDANCE" \
             > "$RUNNER_TEMP/ocr-result.json" 2> "$RUNNER_TEMP/ocr-stderr.log"
 
@@ -180,6 +209,7 @@ jobs:
         if: "!cancelled() && (steps.ocr.outcome == 'success' || steps.ocr.outcome == 'failure')"
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          PR_NUMBER: ${{ steps.refs.outputs.number }}
           BASE_REF: ${{ steps.refs.outputs.base }}
           MERGE_BASE: ${{ steps.history.outputs.merge_base }}
           RANGE_FROM: ${{ steps.range.outputs.from }}
@@ -200,18 +230,19 @@ jobs:
             const { manifest } = JSON.parse(raw);
             if (manifest?.input?.resolved_head !== RANGE_TO || manifest.input.resolved_base !== RANGE_FROM)
               throw new Error('Reviewer did not confirm the requested range');
-            const { data: pr } = await github.rest.pulls.get({...context.repo, pull_number: context.issue.number});
-            if (pr.head.sha !== RANGE_TO || pr.base.ref !== BASE_REF) {
+            const { data: pr } = await github.rest.pulls.get({...context.repo, pull_number: Number(process.env.PR_NUMBER)});
+            if (pr.head.sha !== RANGE_TO || pr.base.ref !== BASE_REF ||
+                (context.eventName === 'workflow_run' && (pr.state !== 'open' || pr.draft))) {
               core.warning('PR changed during review. Skipping stale results.');
               return;
             }
             await runPostReviewComments({
-              github, context, core, fs, resultPath, stderrPath: RUNNER_TEMP + '/ocr-stderr.log',
+              github, context, core, fs, prNumber: Number(process.env.PR_NUMBER), resultPath, stderrPath: RUNNER_TEMP + '/ocr-stderr.log',
               reviewExitCode: OUTCOME === 'success' ? 0 : 1, incremental: true,
               stickySummary: true, appSlug: 'github-actions', checkpointEnabled: true,
               checkpointCarry: CARRY, checkpointBaseRef: BASE_REF, checkpointMergeBase: MERGE_BASE,
               checkpointFingerprint: FINGERPRINT, rangeMode: RANGE_MODE, rangeFrom: RANGE_FROM,
-              rangeTo: RANGE_TO, resolveOutdated: context.payload.action === 'synchronize' ? 'false' : 'true',
+              rangeTo: RANGE_TO, resolveOutdated: context.eventName === 'workflow_run' || context.payload.action === 'synchronize' ? 'false' : 'true',
             });
 
       - name: Summarize review coverage and usage
