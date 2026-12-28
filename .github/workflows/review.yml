@@ -102,7 +102,7 @@ jobs:
           ocr config set llm.use_anthropic false
           ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
           # Let OpenRouter retry individual requests without restarting the review.
-          ocr config set llm.extra_body '{"models":["openrouter/free","mistralai/mistral-5-flash"],"reasoning":{"enabled":false}}'
+          ocr config set llm.extra_body '{"models":["openrouter/free","mistralai/mistral-5-flash"],"reasoning_effort":"low"}'
           ocr config set language English
 
       - name: Fetch PR objects and compute merge base
