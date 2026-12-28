@@ -38,17 +38,39 @@ A newer push during review prevents publication of stale results.
   changing other review semantics. Existing checkpoints from the old
   action trigger one full review on migration.
 
+## Reviews after CI
+
+Call the reusable workflow from a `workflow_run` completion event to let CI
+absorb rapid pushes. Filter the caller by the CI workflow name and path,
+successful `pull_request` runs, and a single associated PR matching the tested
+head. Use `github.event.workflow_run.pull_requests[0].number` for concurrency.
+Include `ready_for_review` in CI triggers so draft PRs get checked when ready.
+
+Reviewbot compares the run with the live PR before checkout. Closed, draft,
+superseded and ambiguous runs skip review. If GitHub omits the PR association
+(for example on some forks), use an authorized `/review` command. CI-triggered
+reviews use the last valid checkpoint, including on a rerun. Manual reviews
+always request full coverage. Never load artifacts or execute PR code in this
+privileged workflow.
+
 ## Review work and diagnostics
 
-On follow-up pushes, the workflow waits 180 seconds before calling OCR.
+By default, on follow-up pushes, the workflow waits 180 seconds before calling OCR.
 Keep the per-PR cancellation group in the caller below so a newer push cancels
 the waiting job. The delay uses runner time but makes no model requests.
 Opening a PR, marking it ready and requesting a manual review skip the delay.
 
+Set `with: { slim_automatic_reviews: true }` on the calling job to run
+automatic PR reviews immediately on `ubuntu-slim`. Keep per-PR cancellation
+enabled. Rapid pushes can spend more model tokens because review can start
+before the next push arrives. Slim jobs have a 15-minute limit and a
+10-minute timeout per group. Request `/review` for a full review on the
+standard runner if a large PR runs out of time.
+
 The workflow requests low reasoning effort for both routes. Mistral rejects
 requests that disable reasoning. OCR still plans
 larger changes and runs one review pass. Up to four groups can run at once.
-Each group gets 15 minutes for planning and review within the 37-minute
+On standard runners each group gets 15 minutes for planning and review within the 37-minute
 job deadline.
 
 The planner and reviewer aim for eight context-gathering rounds per group,
