@@ -47,6 +47,13 @@ jobs:
         shell: bash
         run: sleep 180
 
+      - name: Reserve time to publish the Slim review
+        if: inputs.slim_automatic_reviews && github.event_name != 'issue_comment'
+        id: deadline
+        shell: bash
+        # Allow 30 seconds for runner initialization, publication and check cleanup.
+        run: echo "end=$(($(date +%s) + 15 * 60 - 30))" >> "$GITHUB_OUTPUT"
+
       - name: Resolve trusted base and review refs
         id: refs
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -204,20 +211,32 @@ jobs:
       - name: Review pull request
         id: ocr
         # Reserve time for publishing and closing the check before the job deadline.
-        timeout-minutes: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 12 || 34 }}
+        timeout-minutes: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 14 || 34 }}
         if: steps.range.outcome == 'success' && steps.range.outputs.reason != 'same_head_noop'
         continue-on-error: true
         shell: bash
         env:
-          # Leave time for setup and publishing partial coverage on the 15-minute runner.
-          GROUP_TIMEOUT: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 10 || 15 }}
+          SLIM_DEADLINE: ${{ steps.deadline.outputs.end }}
+          GROUP_TIMEOUT: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 13 || 15 }}
           OCR_LLM_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
           OCR_NO_UPDATE: '1'
           RANGE_FROM: ${{ steps.range.outputs.from }}
           RANGE_TO: ${{ steps.refs.outputs.head }}
           RULES_PATH: ${{ steps.rules.outputs.rules-path }}
         run: |
-          ocr review --from "$RANGE_FROM" --to "$RANGE_TO" \
+          limit=()
+          if [[ -n "$SLIM_DEADLINE" ]]; then
+            remaining=$((SLIM_DEADLINE - $(date +%s)))
+            if (( remaining < 90 )); then
+              echo "::error::Insufficient time left after Slim setup. Retry with /review."
+              exit 1
+            fi
+            # Leave the CLI at least 30 seconds to collect group results.
+            available=$(( (remaining - 30) / 60 ))
+            if (( available < GROUP_TIMEOUT )); then GROUP_TIMEOUT=$available; fi
+            limit=(timeout --kill-after=5s "${remaining}s")
+          fi
+          "${limit[@]}" ocr review --from "$RANGE_FROM" --to "$RANGE_TO" \
             --format json --effort low --timeout "$GROUP_TIMEOUT" --max-tools 50 --concurrency 4 \
             --rule "$RULES_PATH" --background "$REVIEW_GUIDANCE" \
             > "$RUNNER_TEMP/ocr-result.json" 2> "$RUNNER_TEMP/ocr-stderr.log"
