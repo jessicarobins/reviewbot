@@ -78,9 +78,11 @@ Opening a PR, marking it ready and requesting a manual review skip the delay.
 Set `with: { slim_automatic_reviews: true }` on the calling job to run
 automatic PR reviews immediately on `ubuntu-slim`. Keep per-PR cancellation
 enabled. Rapid pushes can spend more model tokens because review can start
-before the next push arrives. Slim jobs have a 15-minute limit and a
-10-minute timeout per group. Request `/review` for a full review on the
-standard runner if a large PR runs out of time.
+before the next push arrives. Slim jobs have a 15-minute limit. The review
+step gets up to 14 minutes, with up to 13 minutes per group. Slow setup
+reduces the available time so the CLI can collect results and the workflow
+can publish findings and close the PR check. Request `/review` for a full
+review on the standard runner if a large PR runs out of time.
 
 The workflow requests low reasoning effort for both routes. Mistral rejects
 requests that disable reasoning. OCR still plans

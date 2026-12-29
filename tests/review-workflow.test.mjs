@@ -496,7 +496,8 @@ test('four review groups share the same job deadline and retain their individual
     workflow.jobs.review['timeout-minutes'],
     `\${{ ${automatic} && 15 || 37 }}`,
   );
-  assert.equal(review.env.GROUP_TIMEOUT, `\${{ ${automatic} && 10 || 15 }}`);
+  assert.equal(review['timeout-minutes'], `\${{ ${automatic} && 14 || 34 }}`);
+  assert.equal(review.env.GROUP_TIMEOUT, `\${{ ${automatic} && 13 || 15 }}`);
   assert.match(review.run, /--concurrency 4\b/);
   assert.match(review.run, /--timeout "\$GROUP_TIMEOUT"/);
   assert.match(review.run, /--effort low\b/);
@@ -578,4 +579,46 @@ test('checks target the verified PR head and link to the exact workflow attempt'
     assert.equal(Boolean(result.failure), expected === 'failure');
     if (changes.MESSAGE) assert.equal(updated.output.summary, changes.MESSAGE);
   }
+});
+
+test('Slim accounts for setup time while manual reviews keep their full budget', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'review-clock-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (elapsed, slim = true) =>
+    spawnSync(
+      'bash',
+      [
+        '-eo',
+        'pipefail',
+        '-c',
+        `
+    date() { echo 1000; }
+    if [[ "$SLIM" == yes ]]; then
+      ${stepById('deadline').run}
+      SLIM_DEADLINE=$(cut -d= -f2 "$GITHUB_OUTPUT")
+    fi
+    date() { echo $((1000 + ELAPSED)); }
+    timeout() { echo "$2" >&3; shift 2; "$@"; }
+    ocr() { echo "$*" >&3; }
+    exec 3>&1
+    ${review.run}
+  `,
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          RUNNER_TEMP: root,
+          GITHUB_OUTPUT: join(root, 'output-' + elapsed),
+          SLIM: slim ? 'yes' : 'no',
+          ELAPSED: String(elapsed),
+          GROUP_TIMEOUT: slim ? '13' : '15',
+        },
+      },
+    );
+  assert.match(run(20).stdout, /^850s\nreview .*--timeout 13 /);
+  assert.match(run(55).stdout, /^815s\nreview .*--timeout 13 /);
+  assert.match(run(100).stdout, /^770s\nreview .*--timeout 12 /);
+  assert.equal(run(800).status, 1);
+  assert.match(run(20, false).stdout, /^review .*--timeout 15 /);
 });
