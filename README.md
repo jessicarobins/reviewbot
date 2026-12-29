@@ -8,7 +8,7 @@ as review input.
 
 ## Review model routing
 
-For both full and incremental reviews, the [workflow](.github/workflows/review.yml)
+For both full and incremental reviews, the [workflow](.github/workflows/review-job.yml)
 asks OpenRouter to try `openrouter/free` first. If a request fails, including
 when the daily free allowance runs out, OpenRouter can route that request to
 `mistralai/mistral-5-flash`. The fallback uses paid OpenRouter credits.
@@ -52,6 +52,21 @@ superseded and ambiguous runs skip review. If GitHub omits the PR association
 reviews use the last valid checkpoint, including on a rerun. Manual reviews
 always request full coverage. Never load artifacts or execute PR code in this
 privileged workflow.
+
+### Showing review progress on the pull request
+
+GitHub associates the workflow run with the default branch for both
+`workflow_run` and `issue_comment`. To show a check on the actual PR commit,
+call `jessicarobins/reviewbot/.github/workflows/review-job.yml@v1` with
+`publish_check: true`. Grant the calling job only `contents: read`,
+`pull-requests: write`, `issues: write` and `checks: write`. The job inherits
+these permissions. The default `review.yml` wrapper keeps the original
+permissions and does not create a check.
+
+The check links to the specific run attempt. Success means the revision has
+complete review coverage, even when there are findings. Partial coverage and
+failures are red. Superseded reviews are cancelled. The check is advisory
+unless explicitly required by branch rules.
 
 ## Review work and diagnostics
 

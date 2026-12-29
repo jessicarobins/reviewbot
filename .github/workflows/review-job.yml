@@ -1,0 +1,369 @@
+name: Open Code Review job
+
+on:
+  workflow_call:
+    inputs:
+      publish_check:
+        description: Publish a check on the verified PR head. Requires checks write permission.
+        type: boolean
+        default: false
+      slim_automatic_reviews:
+        description: Run automatic PR reviews immediately on ubuntu-slim. Manual reviews keep the full time budget.
+        type: boolean
+        default: false
+      mandatory_rule_paths:
+        description: Newline-separated mandatory rule files in the caller's trusted base branch.
+        required: false
+        type: string
+        default: |-
+          AGENTS.md
+          .github/skills/code-review/SKILL.md
+    secrets:
+      OPENROUTER_API_KEY:
+        required: true
+
+# Inherit the caller's explicit permissions. The legacy wrapper omits checks.
+
+jobs:
+  review:
+    runs-on: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 'ubuntu-slim' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 15 || 37 }}
+    env:
+      OCR_MODEL: openrouter/free
+      OCR_HELPER: .reviewbot-ocr/scripts/github-actions/post-review-comments.js
+      OCR_VERSION: '1.14.9'
+      REVIEW_GUIDANCE: >-
+        Aim for at most 8 context-gathering rounds per review group.
+        Start with the supplied diffs. Batch independent reads and searches
+        in one round and read only the relevant line ranges. Reuse evidence
+        across files. Avoid repeating searches or reading the same diff again.
+        At the target, finish outstanding mandatory checks, submit verified
+        findings and call task_done once every assigned file is covered.
+        Never mark an incomplete group complete.
+    steps:
+      # The caller cancels superseded runs in its per-PR concurrency group.
+      - name: Wait for follow-up pushes before spending review tokens
+        if: github.event.action == 'synchronize' && github.event_name == 'pull_request_target' && !inputs.slim_automatic_reviews
+        shell: bash
+        run: sleep 180
+
+      - name: Resolve trusted base and review refs
+        id: refs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { eventName, payload } = context;
+            let pr = payload.pull_request;
+            if (eventName === 'workflow_run') {
+              // Use only GitHub's run metadata and live PR, never CI artifacts or PR code.
+              const run = payload.workflow_run;
+              const [link] = run.pull_requests || [];
+              if (run.event !== 'pull_request' || run.conclusion !== 'success' ||
+                  run.actor?.type !== 'User' || !link?.number || run.pull_requests.length !== 1 ||
+                  link.head.sha !== run.head_sha) {
+                core.info('Skipping CI run without a single matching successful PR.');
+                return;
+              }
+              ({ data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: link.number }));
+              if (pr.state !== 'open' || pr.draft || pr.head.sha !== run.head_sha ||
+                  pr.head.repo?.id !== run.head_repository?.id || pr.head.ref !== run.head_branch ||
+                  pr.base.ref !== link.base.ref) {
+                core.info('Skipping draft, closed or superseded PR.');
+                return;
+              }
+            } else if (eventName === 'issue_comment') {
+              ({ data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number }));
+            } else if (eventName !== 'pull_request_target') {
+              throw new Error('Unsupported review event');
+            }
+            core.setOutput('number', pr.number);
+            core.setOutput('base', pr.base.ref);
+            core.setOutput('head', pr.head.sha);
+
+      - name: Start PR review check
+        id: start_check
+        if: inputs.publish_check && steps.refs.outputs.number != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          HEAD_SHA: ${{ steps.refs.outputs.head }}
+        with:
+          script: |
+            const { GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, HEAD_SHA } = process.env;
+            const { data } = await github.rest.checks.create({
+              ...context.repo, name: 'Open Code Review', head_sha: HEAD_SHA,
+              status: 'in_progress',
+              details_url: `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}`,
+              output: { title: 'Review in progress', summary: 'Reviewing the pull request head.' },
+            });
+            core.setOutput('id', data.id);
+
+      - name: Checkout trusted caller base branch
+        if: steps.refs.outputs.number != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.refs.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare trusted project rules and skill catalog
+        if: steps.refs.outputs.number != ''
+        id: rules
+        uses: jessicarobins/reviewbot/.github/actions/prepare-review-rules@ed677c74d89be1cf035995044f742204f872130c
+        with:
+          mandatory-rule-paths: ${{ inputs.mandatory_rule_paths }}
+
+      - name: Check out pinned OCR checkpoint and comment helper
+        if: steps.refs.outputs.number != ''
+        id: helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alibaba/open-code-review
+          ref: 90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
+          path: .reviewbot-ocr
+          persist-credentials: false
+          # Keep the helper's CommonJS package boundary even in ESM projects.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /package.json
+            /scripts/github-actions/post-review-comments.js
+
+      - name: Install pinned reviewer
+        if: steps.refs.outputs.number != ''
+        shell: bash
+        env:
+          OCR_NO_UPDATE: '1'
+        run: |
+          npm install -g "@alibaba-group/open-code-review@$OCR_VERSION"
+          ocr version | grep -F "open-code-review v$OCR_VERSION "
+          ocr config set llm.url https://openrouter.ai/api/v1/chat/completions
+          ocr config set llm.model "$OCR_MODEL"
+          ocr config set llm.protocol openai
+          ocr config set llm.use_anthropic false
+          ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
+          # Let OpenRouter retry individual requests without restarting the review.
+          ocr config set llm.extra_body '{"models":["openrouter/free","mistralai/mistral-5-flash"],"reasoning_effort":"low"}'
+          ocr config set language English
+
+      - name: Fetch PR objects and compute merge base
+        if: steps.refs.outputs.number != ''
+        id: history
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.refs.outputs.head }}
+          PR_NUMBER: ${{ steps.refs.outputs.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
+          [[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]] || { echo "PR head changed"; exit 1; }
+          merge_base=$(git merge-base HEAD "$HEAD_SHA")
+          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
+
+      - name: Choose review range
+        if: steps.refs.outputs.number != ''
+        id: range
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.refs.outputs.number }}
+          BASE_REF: ${{ steps.refs.outputs.base }}
+          HEAD_SHA: ${{ steps.refs.outputs.head }}
+          MERGE_BASE: ${{ steps.history.outputs.merge_base }}
+          RULES_PATH: ${{ steps.rules.outputs.rules-path }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { spawnSync } = require('node:child_process');
+            const { createHash } = require('node:crypto');
+            const { readCheckpointComment, resolveCheckpointRange } =
+              require(process.env.GITHUB_WORKSPACE + '/' + process.env.OCR_HELPER);
+            const { BASE_REF, HEAD_SHA, MERGE_BASE, RULES_PATH, OCR_VERSION, REVIEW_GUIDANCE } = process.env;
+            const local = '.opencodereview/rule.json';
+            // Invalidate on changes to review policy, independently of model routing.
+            const fingerprint = createHash('sha256').update(JSON.stringify([
+              'reviewbot-v1', OCR_VERSION, REVIEW_GUIDANCE, fs.readFileSync(RULES_PATH, 'utf8'),
+              fs.existsSync(local) ? fs.readFileSync(local, 'utf8') : null
+            ])).digest('hex');
+            const common = { github, ...context.repo, prNumber: Number(process.env.PR_NUMBER),
+              appSlug: 'github-actions', log: core.info };
+            const read = await readCheckpointComment(common);
+            const range = await resolveCheckpointRange({
+              ...common, read, enabled: true, fingerprint, baseRef: BASE_REF,
+              mergeBase: MERGE_BASE, headSha: HEAD_SHA,
+              fullReview: context.eventName === 'issue_comment',
+              eventAction: context.payload.action,
+              isAncestor: (before, after) => spawnSync('git', ['merge-base', '--is-ancestor', before, after]).status,
+            });
+            core.setOutput('from', range.mode === 'checkpoint' ? range.from : MERGE_BASE);
+            core.setOutput('mode', range.mode);
+            core.setOutput('reason', range.reason);
+            core.setOutput('carry', read.raw);
+            core.setOutput('fingerprint', fingerprint);
+            core.info('Review scope: ' + range.mode + ' (' + range.reason + ')');
+
+      - name: Review pull request
+        id: ocr
+        # Reserve time for publishing and closing the check before the job deadline.
+        timeout-minutes: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 12 || 34 }}
+        if: steps.range.outcome == 'success' && steps.range.outputs.reason != 'same_head_noop'
+        continue-on-error: true
+        shell: bash
+        env:
+          # Leave time for setup and publishing partial coverage on the 15-minute runner.
+          GROUP_TIMEOUT: ${{ inputs.slim_automatic_reviews && github.event_name != 'issue_comment' && 10 || 15 }}
+          OCR_LLM_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
+          OCR_NO_UPDATE: '1'
+          RANGE_FROM: ${{ steps.range.outputs.from }}
+          RANGE_TO: ${{ steps.refs.outputs.head }}
+          RULES_PATH: ${{ steps.rules.outputs.rules-path }}
+        run: |
+          ocr review --from "$RANGE_FROM" --to "$RANGE_TO" \
+            --format json --effort low --timeout "$GROUP_TIMEOUT" --max-tools 50 --concurrency 4 \
+            --rule "$RULES_PATH" --background "$REVIEW_GUIDANCE" \
+            > "$RUNNER_TEMP/ocr-result.json" 2> "$RUNNER_TEMP/ocr-stderr.log"
+
+      - name: Publish findings and preserve the last complete checkpoint
+        id: post
+        if: "!cancelled() && (steps.ocr.outcome == 'success' || steps.ocr.outcome == 'failure')"
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.refs.outputs.number }}
+          BASE_REF: ${{ steps.refs.outputs.base }}
+          MERGE_BASE: ${{ steps.history.outputs.merge_base }}
+          RANGE_FROM: ${{ steps.range.outputs.from }}
+          RANGE_TO: ${{ steps.refs.outputs.head }}
+          RANGE_MODE: ${{ steps.range.outputs.mode }}
+          CARRY: ${{ steps.range.outputs.carry }}
+          FINGERPRINT: ${{ steps.range.outputs.fingerprint }}
+          OUTCOME: ${{ steps.ocr.outcome }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { RUNNER_TEMP, BASE_REF, MERGE_BASE, RANGE_FROM, RANGE_TO, RANGE_MODE,
+              CARRY, FINGERPRINT, OUTCOME } = process.env;
+            const { runPostReviewComments } = require(process.env.GITHUB_WORKSPACE + '/' + process.env.OCR_HELPER);
+            const resultPath = RUNNER_TEMP + '/ocr-result.json';
+            const raw = fs.readFileSync(resultPath, 'utf8');
+            if (!raw.trim() && OUTCOME === 'failure') return;
+            const { manifest } = JSON.parse(raw);
+            if (manifest?.input?.resolved_head !== RANGE_TO || manifest.input.resolved_base !== RANGE_FROM)
+              throw new Error('Reviewer did not confirm the requested range');
+            const { data: pr } = await github.rest.pulls.get({...context.repo, pull_number: Number(process.env.PR_NUMBER)});
+            if (pr.head.sha !== RANGE_TO || pr.base.ref !== BASE_REF ||
+                (context.eventName === 'workflow_run' && (pr.state !== 'open' || pr.draft))) {
+              core.setOutput('superseded', 'true');
+              core.warning('PR changed during review. Skipping stale results.');
+              return;
+            }
+            await runPostReviewComments({
+              github, context, core, fs, prNumber: Number(process.env.PR_NUMBER), resultPath, stderrPath: RUNNER_TEMP + '/ocr-stderr.log',
+              reviewExitCode: OUTCOME === 'success' ? 0 : 1, incremental: true,
+              stickySummary: true, appSlug: 'github-actions', checkpointEnabled: true,
+              checkpointCarry: CARRY, checkpointBaseRef: BASE_REF, checkpointMergeBase: MERGE_BASE,
+              checkpointFingerprint: FINGERPRINT, rangeMode: RANGE_MODE, rangeFrom: RANGE_FROM,
+              rangeTo: RANGE_TO, resolveOutdated: context.eventName === 'workflow_run' || context.payload.action === 'synchronize' ? 'false' : 'true',
+            });
+
+      - name: Summarize review coverage and usage
+        if: always() && !cancelled() && steps.range.outcome == 'success'
+        shell: bash
+        env:
+          RANGE_MODE: ${{ steps.range.outputs.mode }}
+          RANGE_REASON: ${{ steps.range.outputs.reason }}
+          CHECKPOINT_AFTER: ${{ steps.post.outputs.checkpoint_after }}
+        run: |
+          # Only numeric totals and trusted action metadata go to the summary.
+          {
+            echo '### Review coverage and usage'
+            echo
+            printf 'Range — %s (%s)\n\n' "${RANGE_MODE:-unknown}" "${RANGE_REASON:-unknown}"
+            if [[ "$RANGE_REASON" == corrupt_checkpoint ]]; then
+              echo 'The previous summary lacked a readable checkpoint. This can happen after a partial first review.'
+              echo
+            fi
+            if [[ "$RANGE_REASON" == same_head_noop ]]; then
+              echo 'This revision was already reviewed.'
+              exit 0
+            fi
+            if [[ -n "$CHECKPOINT_AFTER" ]]; then
+              echo 'Checkpoint advanced.'
+            else
+              echo 'Checkpoint did not advance. The next push may repeat this work.'
+            fi
+            echo
+            report="$RUNNER_TEMP/ocr-result.json"
+            if [[ ! -s "$report" ]] || ! jq -er '
+              def count: if type == "number" then tostring else "unavailable" end;
+              .manifest.coverage as $c |
+              select(($c.selected | type) == "array") |
+              "- Coverage — \(($c.completed | length) + ($c.reused | length))/\($c.selected | length) files, \([$c.failed[]? | select(.classification == "timeout")] | length) timed out",
+              "- Model requests — \(.retry_report.total_requests | count), tool calls — \(.tool_calls.total | count)",
+              ([.retry_report.requests[]?.attempts[]?.status_code |
+                select(type == "number" and . >= 400 and . <= 599)] |
+                group_by(.)[] | "- HTTP \(.[0]) failed attempts — \(length)"),
+              "- Input tokens — \(.summary.input_tokens | count), including \(.summary.cache_read_tokens | count) cached",
+              "- Output tokens — \(.summary.output_tokens | count)"
+            ' "$report"; then
+              echo 'Usage report unavailable.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report incomplete review
+        id: incomplete
+        if: "!cancelled() && steps.ocr.outcome == 'failure'"
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/ocr-result.json"
+          message='Open Code Review failed. Check coverage and retry with /review.'
+          if jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 402)' "$report" >/dev/null 2>&1; then
+            message='OpenRouter credit limit reached (HTTP 402). Check the account balance and key limit before retrying.'
+          elif jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 429)' "$report" >/dev/null 2>&1; then
+            message='OpenRouter rate limited requests (HTTP 429). Retry later with /review.'
+          elif jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 401)' "$report" >/dev/null 2>&1; then
+            message='OpenRouter rejected authentication (HTTP 401). Check the configured key.'
+          fi
+          echo "message=$message" >> "$GITHUB_OUTPUT"
+          echo "### $message" >> "$GITHUB_STEP_SUMMARY"
+          if jq -e '(.manifest.coverage | (.completed + .reused) | length) > 0' "$report" >/dev/null 2>&1; then
+            echo "::warning::Partial coverage. $message"
+          else
+            echo "::error::$message"
+            exit 1
+          fi
+
+      - name: Complete PR review check
+        id: finish_check
+        if: always() && steps.start_check.outputs.id != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CHECK_ID: ${{ steps.start_check.outputs.id }}
+          HEAD_SHA: ${{ steps.refs.outputs.head }}
+          JOB_STATUS: ${{ job.status }}
+          SUPERSEDED: ${{ steps.post.outputs.superseded }}
+          ALREADY_REVIEWED: ${{ steps.range.outputs.reason == 'same_head_noop' }}
+          CHECKPOINT: ${{ steps.post.outputs.checkpoint_after }}
+          MESSAGE: ${{ steps.incomplete.outputs.message }}
+        with:
+          retries: 2
+          script: |
+            const { CHECK_ID, HEAD_SHA, JOB_STATUS, SUPERSEDED, ALREADY_REVIEWED, CHECKPOINT, MESSAGE } = process.env;
+            const cancelled = JOB_STATUS === 'cancelled' || SUPERSEDED === 'true';
+            // The helper advances the checkpoint only after full coverage and publication.
+            const complete = JOB_STATUS === 'success' && (ALREADY_REVIEWED === 'true' || CHECKPOINT === HEAD_SHA);
+            let conclusion = 'failure';
+            let title = 'Review failed or incomplete';
+            let summary = MESSAGE || 'See the workflow run for details. Use /review to retry.';
+            if (cancelled) {
+              conclusion = 'cancelled';
+              title = 'Review cancelled';
+              summary = 'The review was cancelled or the pull request changed.';
+            } else if (complete) {
+              conclusion = 'success';
+              title = 'Review complete';
+              summary = 'Coverage is complete for this revision. See the pull request for findings.';
+            }
+            await github.rest.checks.update({
+              ...context.repo, check_run_id: Number(CHECK_ID),
+              status: 'completed', conclusion, output: { title, summary },
+            });
+            if (conclusion === 'failure') core.setFailed(summary);
