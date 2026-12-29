@@ -9,7 +9,7 @@ import { load } from 'js-yaml';
 
 const workflow = load(
   readFileSync(
-    new URL('../.github/workflows/review.yml', import.meta.url),
+    new URL('../.github/workflows/review-job.yml', import.meta.url),
     'utf8',
   ),
 );
@@ -115,6 +115,9 @@ const execute = async (id, github, context, env) => {
   const core = {
     info: () => {},
     warning: () => {},
+    setFailed: (message) => {
+      outputs.failure = message;
+    },
     setOutput: (key, value) => {
       outputs[key] = value;
     },
@@ -421,13 +424,14 @@ test('failed reviews distinguish throttling and invalid credentials without expo
     writeFileSync(join(root, 'ocr-result.json'), JSON.stringify(report));
     const { status, stdout } = spawnSync(
       'bash',
-      ['-eo', 'pipefail', '-c', steps.at(-1).run],
+      ['-eo', 'pipefail', '-c', stepById('incomplete').run],
       {
         encoding: 'utf8',
         env: {
           PATH: process.env.PATH,
           RUNNER_TEMP: root,
           GITHUB_STEP_SUMMARY: join(root, 'summary'),
+          GITHUB_OUTPUT: join(root, 'output'),
         },
       },
     );
@@ -438,6 +442,7 @@ test('failed reviews distinguish throttling and invalid credentials without expo
     assert.doesNotMatch(summary, /private-id/);
     return stdout;
   };
+  assert.match(run(402), /::error::.*credit limit/);
   assert.match(run(429), /::error::.*rate limited/);
   assert.match(run(401), /::error::.*authentication/);
   assert.match(run(503, [{}]), /::warning::Partial coverage/);
@@ -495,4 +500,82 @@ test('four review groups share the same job deadline and retain their individual
   assert.match(review.run, /--concurrency 4\b/);
   assert.match(review.run, /--timeout "\$GROUP_TIMEOUT"/);
   assert.match(review.run, /--effort low\b/);
+});
+
+test('existing callers keep the same permissions and do not publish checks', () => {
+  const wrapper = load(
+    readFileSync(
+      new URL('../.github/workflows/review.yml', import.meta.url),
+      'utf8',
+    ),
+  );
+  const job = wrapper.jobs.review;
+  assert.equal(job.uses, './.github/workflows/review-job.yml');
+  assert.equal(job.permissions.checks, undefined);
+  assert.equal(job.with.publish_check, undefined);
+  assert.equal(workflow.on.workflow_call.inputs.publish_check.default, false);
+  assert.equal(
+    stepById('start_check').if,
+    "inputs.publish_check && steps.refs.outputs.number != ''",
+  );
+  assert.equal(
+    stepById('finish_check').if,
+    "always() && steps.start_check.outputs.id != ''",
+  );
+});
+
+test('checks target the verified PR head and link to the exact workflow attempt', async () => {
+  const head = 'a'.repeat(40);
+  const context = { repo: { owner: 'org', repo: 'test' }, sha: 'b'.repeat(40) };
+  const env = {
+    HEAD_SHA: head,
+    GITHUB_SERVER_URL: 'https://github.com',
+    GITHUB_REPOSITORY: 'org/test',
+    GITHUB_RUN_ID: '123',
+    GITHUB_RUN_ATTEMPT: '2',
+  };
+  let updated;
+  const github = {
+    rest: {
+      checks: {
+        create: async (check) => {
+          assert.equal(check.head_sha, head);
+          assert.equal(check.name, 'Open Code Review');
+          assert.equal(check.status, 'in_progress');
+          assert.equal(
+            check.details_url,
+            'https://github.com/org/test/actions/runs/123/attempts/2',
+          );
+          return { data: { id: 99 } };
+        },
+        update: async (check) => {
+          updated = check;
+        },
+      },
+    },
+  };
+  const start = await execute('start_check', github, context, env);
+  for (const [expected, changes] of [
+    ['success', { CHECKPOINT: head }],
+    ['success', { ALREADY_REVIEWED: 'true' }],
+    ['failure', { CHECKPOINT: '' }],
+    ['failure', { CHECKPOINT: context.sha }],
+    ['failure', { JOB_STATUS: 'failure', CHECKPOINT: head }],
+    ['failure', { MESSAGE: 'HTTP 402' }],
+    ['cancelled', { SUPERSEDED: 'true' }],
+    ['cancelled', { JOB_STATUS: 'cancelled' }],
+  ]) {
+    updated = undefined;
+    const result = await execute('finish_check', github, context, {
+      ...env,
+      CHECK_ID: String(start.id),
+      JOB_STATUS: 'success',
+      ...changes,
+    });
+    assert.equal(updated.check_run_id, 99);
+    assert.equal(updated.status, 'completed');
+    assert.equal(updated.conclusion, expected);
+    assert.equal(Boolean(result.failure), expected === 'failure');
+    if (changes.MESSAGE) assert.equal(updated.output.summary, changes.MESSAGE);
+  }
 });
