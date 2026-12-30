@@ -445,7 +445,75 @@ test('failed reviews distinguish throttling and invalid credentials without expo
   assert.match(run(402), /::error::.*credit limit/);
   assert.match(run(429), /::error::.*rate limited/);
   assert.match(run(401), /::error::.*authentication/);
+  assert.match(run(403), /::error::.*HTTP 403.*no readable error body/);
   assert.match(run(503, [{}]), /::warning::Partial coverage/);
+});
+
+test('403 diagnostics expose only fixed hints in annotations, summaries and check outputs', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'review-forbidden-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const summary = join(root, 'summary');
+  const output = join(root, 'output');
+  const prefix =
+    '[ocr] Subtask error for group "private.js": LLM completion error: POST "https://openrouter.ai/api/v1/chat/completions": 403 Forbidden ';
+  const blocked =
+    prefix +
+    JSON.stringify({
+      code: 403,
+      message:
+        'Request blocked: prompt injection patterns detected\n::error::private',
+      metadata: { raw: 'sk-or-private', request_id: 'secret' },
+    });
+  writeFileSync(
+    join(root, 'ocr-stderr.log'),
+    [
+      blocked,
+      blocked,
+      prefix + '{"error":{"message":"Restricted data region private"}}',
+      prefix + ': <html>secret</html>',
+      prefix + '{"message":"unexpected private detail"}',
+      prefix + '{bad JSON private',
+      prefix.replace('403 Forbidden', '400 Bad Request') +
+        '{"message":"budget"}',
+      'private.js: guardrail',
+    ].join('\n'),
+  );
+  writeFileSync(
+    join(root, 'ocr-result.json'),
+    JSON.stringify({
+      manifest: { coverage: { completed: [{}], reused: [] } },
+      retry_report: { requests: [{ attempts: [{ status_code: 403 }] }] },
+    }),
+  );
+  const stdout = execFileSync(
+    'bash',
+    ['-eo', 'pipefail', '-c', stepById('incomplete').run],
+    {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        RUNNER_TEMP: root,
+        GITHUB_STEP_SUMMARY: summary,
+        GITHUB_OUTPUT: output,
+      },
+    },
+  );
+  assert.match(stdout, /^::warning::Partial coverage/);
+  for (const text of [
+    stdout,
+    readFileSync(summary, 'utf8'),
+    readFileSync(output, 'utf8'),
+  ]) {
+    assert.match(
+      text,
+      /HTTP 403.*HTML block page, prompt injection filter, region restriction, unrecognized provider message/,
+    );
+    assert.doesNotMatch(
+      text,
+      /private|secret|::error::|guardrail|budget|spending limit|openrouter.ai/i,
+    );
+    assert.equal(text.trim().split('\n').length, 1);
+  }
 });
 
 test('the reviewer configures free-first request fallback for both review ranges', () => {

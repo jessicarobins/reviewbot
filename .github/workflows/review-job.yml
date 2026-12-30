@@ -340,6 +340,32 @@ jobs:
             message='OpenRouter rate limited requests (HTTP 429). Retry later with /review.'
           elif jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 401)' "$report" >/dev/null 2>&1; then
             message='OpenRouter rejected authentication (HTTP 401). Check the configured key.'
+          elif jq -e 'any(.retry_report.requests[]?.attempts[]?; .status_code == 403)' "$report" >/dev/null 2>&1; then
+            # The pinned CLI puts the OpenAI error object on stderr, outside
+            # retry_report. Only emit fixed labels, never provider text or IDs.
+            message='Review request forbidden (HTTP 403).'
+            reasons=$(jq -Rnr '
+              def reason:
+                ascii_downcase |
+                if test("region|country|territor|geograph") then "region restriction"
+                elif test("budget|spending|credit limit|key limit|quota") then "spending limit"
+                elif test("prompt injection") then "prompt injection filter"
+                elif test("moderation|content filter|content policy") then "content policy"
+                elif test("disabled|suspended|deactivated|banned") then "account or key restriction"
+                elif test("model|provider") and test("allow|access|permit|restrict|denied") then "model or provider access"
+                elif test("guardrail|allow.?list") then "guardrail"
+                elif test("permission|not allowed|not permitted|access denied") then "access policy"
+                else "unrecognized provider message" end;
+              def classify:
+                if test("^\\s*(<!doctype html|<html)"; "i") then "HTML block page"
+                else fromjson? | objects | (.error // .) | objects | .message | strings | reason end;
+              "POST \"https://openrouter.ai/api/v1/chat/completions\": 403 Forbidden " as $prefix |
+              [inputs |
+                select(contains($prefix)) |
+                split($prefix)[1] | ltrimstr(": ") | classify
+              ] | unique | join(", ")
+            ' "$RUNNER_TEMP/ocr-stderr.log" 2>/dev/null) || reasons=''
+            message="$message Provider hints — ${reasons:-no readable error body}. Check OpenRouter key and workspace policies."
           fi
           echo "message=$message" >> "$GITHUB_OUTPUT"
           echo "### $message" >> "$GITHUB_STEP_SUMMARY"

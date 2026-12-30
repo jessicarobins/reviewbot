@@ -103,6 +103,15 @@ count with more files timing out may indicate less coverage. The summary
 reads numeric fields from the CLI's temporary report with `jq`.
 It never uploads the report. Logs can include file paths and tool details.
 
+For a failed review with HTTP 403 attempts, the workflow checks the pinned
+CLI’s temporary stderr for OpenRouter error responses. The Actions summary,
+annotation and PR check show fixed hints such as a spending limit, region
+restriction, content filter or HTML block page. These are clues inferred
+from the response, not confirmed root causes. An unrecognized message or
+missing body leaves the cause unknown. The diagnostic never copies provider
+text, headers, identifiers, prompts or file paths into those outputs. HTTP
+402, 429 and 401 retain priority when several statuses occur together.
+
 A checkpoint represents a completed review of a commit range. A partial
 first run leaves a summary without a checkpoint. OCR may report this as
 `corrupt_checkpoint` on the next push. A partial later run can retain the
